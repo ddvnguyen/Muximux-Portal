@@ -856,11 +856,13 @@
   let currentNavHash = '';
 
   // M-702: a hash that pointed at no app yet (a port lease creates its app
-  // after this page loaded). Remembered until the route resolves or the user
-  // navigates away, so a later config push can resolve it once. A reserved
-  // view (Settings/Logs) parks it: the hash no longer matches, so resync
-  // cannot act on it until the user returns to that route.
-  let pendingUnmatchedHash: string | null = $state(null);
+  // after this page loaded). Remembered while that unmatched route stays in
+  // the address bar, so a later config push can resolve it once. Opening a
+  // reserved view (Settings/Logs) calls navigateHash(), which clears it
+  // because the new hash differs -- it is NOT parked there, and resync will
+  // not revisit it after the user returns. Plain variable, not $state: only
+  // read/written inside ordinary functions, never in a reactive context.
+  let pendingUnmatchedHash: string | null = null;
 
   // Whether an app frame is the one shown, with nothing covering it.
   function frameVisible(frame: HTMLIFrameElement): boolean {

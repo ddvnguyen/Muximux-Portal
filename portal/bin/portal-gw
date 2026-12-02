@@ -68,7 +68,6 @@ LISTEN = ("127.0.0.1", int(sys.argv[1]) if len(sys.argv) > 1 else 3738)
 REGISTRY_URL = "http://127.0.0.1:3726/ports/v1/registry"
 LEASES_URL = "http://127.0.0.1:3726/lease/v1/leases"
 DENY_FILE = os.environ.get("PORTAL_GW_DENY_FILE") or os.path.join(CONFIG_DIR, "ports-deny.yaml")
-REGISTERED_FILE = os.path.join(CONFIG_DIR, "ports.registered.json")
 FALLBACK_PORTS = {3701, 9090}
 CACHE_SECONDS = 5
 # M-702: a lease can open after the 5s allowlist snapshot was taken, so the
@@ -78,7 +77,19 @@ CACHE_SECONDS = 5
 # the refresh window of a different port that just opened.
 FORCED_REFRESH_MIN = 1.0
 FORCED_REFRESH_MAX_PORTS = 256
+# A per-port limit alone still lets N distinct unknown ports trigger N
+# blocking registry+lease fetches on the event loop (scanner noise, dead
+# apps). Add a GLOBAL burst bucket on top: at most 8 refreshes in any rolling
+# 1s window. 8 is deliberate room for a few unrelated misses (the 5s cache
+# means a busy portal can see several in the same second) while still
+# leaving budget for the one port that just leased and must render now.
+# When the bucket is full we make NO fetch and answer from the cached
+# snapshot: a miss stays a miss until the window rolls or CACHE_SECONDS
+# expires. The per-port dict stays bounded by FORCED_REFRESH_MAX_PORTS.
+FORCED_REFRESH_GLOBAL_MAX = 8
+FORCED_REFRESH_WINDOW = 1.0
 _forced_refresh = {}  # port -> last forced-refresh time
+_forced_refresh_burst = []  # global rolling window of forced-refresh timestamps
 
 def _portal_hosts():
     """Portal hostnames without placeholders (M-547).
@@ -226,25 +237,18 @@ def _load_deny():
 
 
 def allowed_ports():
-    """Registry ∪ current registrations ∪ leases, minus deny list; cached 5s."""
+    """Registry ∪ leases, minus deny list; cached 5s."""
     if time.time() - _cache["t"] < CACHE_SECONDS:
         return _cache["allow"]
     try:
         with urllib.request.urlopen(REGISTRY_URL, timeout=2) as r:
             reg = json.load(r)
+        # lease-api's /ports/v1/registry already serves portslib.merged_rows(),
+        # so static, dynamic and registered rows are all present here. No
+        # separate ports.registered.json read is needed (and it would bypass
+        # the deny-list/expiry logic that lives in the registry response).
         ports = {int(e["port"]) for e in reg.get("entries", [])
                  if isinstance(e, dict) and e.get("port")}
-        # lease-api's registry omits registered ports because its merged view
-        # has an empty listening set. Respect registration expiry directly.
-        try:
-            with open(REGISTERED_FILE) as f:
-                registered = json.load(f).get("entries", [])
-            now = time.time()
-            ports |= {int(e["port"]) for e in registered
-                      if isinstance(e, dict) and e.get("port")
-                      and now <= e.get("last_seen", 0) + e.get("ttl", 60)}
-        except FileNotFoundError:
-            pass  # No self-registered processes yet.
         ports |= FALLBACK_PORTS
         try:
             with urllib.request.urlopen(LEASES_URL, timeout=2) as r:
@@ -269,25 +273,37 @@ def port_allowed(port):
     """Single allowlist gate for gateway and favicon requests (M-702).
 
     A miss can be a race with POST /ports/v1/open: the lease exists but the
-    cached snapshot predates it. Refresh once (rate-limited per port) before
-    refusing so the first click renders without a reload. The deny list still
-    wins: allowed_ports() subtracts it on every refresh and keeps the
-    last-known set if it is unreadable. A failed refresh keeps the stale
-    cache, exactly as allowed_ports() already does.
+    cached snapshot predates it. Refresh once (rate-limited per port AND by
+    a global rolling-window burst cap) before refusing so the first click
+    renders without a reload. The deny list still wins: allowed_ports()
+    subtracts it on every refresh and keeps the last-known set if it is
+    unreadable. A failed refresh keeps the stale cache, exactly as
+    allowed_ports() already does. When the global cap is hit, no fetch is
+    made and membership is answered from the current snapshot.
     """
     allowed = allowed_ports()
     if port in allowed:
         return True
     now = time.time()
-    if now - _forced_refresh.get(port, 0.0) >= FORCED_REFRESH_MIN:
-        _forced_refresh[port] = now
-        if len(_forced_refresh) > FORCED_REFRESH_MAX_PORTS:
-            oldest = sorted(_forced_refresh, key=_forced_refresh.get)[
-                :len(_forced_refresh) - FORCED_REFRESH_MAX_PORTS]
-            for stale_port in oldest:
-                del _forced_refresh[stale_port]
-        _cache["t"] = 0.0  # invalidate so allowed_ports() really re-fetches
-        allowed = allowed_ports()
+    if now - _forced_refresh.get(port, 0.0) < FORCED_REFRESH_MIN:
+        return port in allowed
+    # Global burst cap: drop stamps older than the rolling window (a filter,
+    # not pop(0), so a backwards wall-clock jump cannot leave it unsorted),
+    # then admit this refresh only if there is still budget. On saturation
+    # make NO fetch — answer from the snapshot allowed_ports() already gave.
+    cutoff = now - FORCED_REFRESH_WINDOW
+    _forced_refresh_burst[:] = [t for t in _forced_refresh_burst if t > cutoff]
+    if len(_forced_refresh_burst) >= FORCED_REFRESH_GLOBAL_MAX:
+        return port in allowed
+    _forced_refresh_burst.append(now)
+    _forced_refresh[port] = now
+    if len(_forced_refresh) > FORCED_REFRESH_MAX_PORTS:
+        oldest = sorted(_forced_refresh, key=_forced_refresh.get)[
+            :len(_forced_refresh) - FORCED_REFRESH_MAX_PORTS]
+        for stale_port in oldest:
+            del _forced_refresh[stale_port]
+    _cache["t"] = 0.0  # invalidate so allowed_ports() really re-fetches
+    allowed = allowed_ports()
     return port in allowed
 
 
@@ -936,6 +952,31 @@ def rewrite_cockpit_html_paths(html, port=9090):
         html)
 
 
+def rewrite_root_base_href(html, port):
+    """Keep an app whose HTML uses `<base href="/">` loadable under /p/<port>/.
+
+    With a root base, relative `<script src="./assets/...">` tags resolve at
+    the portal host root and 404 instead of through the gateway. Opt in per
+    port with `base_href: rewrite` in port-profiles.yaml.
+    """
+    html = re.sub(
+        r'(?i)(<base\b[^>]*\bhref\s*=\s*)(["\'])/(["\'])',
+        lambda match: (match.group(1) + match.group(2) + f"/p/{port}/"
+                       + match.group(3)),
+        html)
+    # Apps that build asset/API/SSE URLs from JS_BASE still target the host
+    # root; EventSource is not covered by the injected fetch/WebSocket shim.
+    return re.sub(
+        r'(?i)(window\.__WEBUI_BASE_PATH__\s*=\s*)(["\'])/(["\'])',
+        lambda match: (match.group(1) + match.group(2) + f"/p/{port}"
+                       + match.group(3)),
+        html)
+
+
+def port_rewrite_base_href(port):
+    return str(port_profile(port).get("base_href", "")).strip().lower() == "rewrite"
+
+
 def rewrite_manifest_link(html, port):
     """Prefix the app manifest link and force credentialed fetch (M-514).
 
@@ -1271,6 +1312,8 @@ async def gw(request):
                     # rewrite to any-port Cockpit instance (e.g. throwaway
                     # --local-session test servers); other apps unaffected.
                     s = rewrite_cockpit_html_paths(s, port)
+                if port_rewrite_base_href(port):
+                    s = rewrite_root_base_href(s, port)
                 s = rewrite_manifest_link(s, port)
                 resp.headers["Permissions-Policy"] = unload_policy(
                     {k: v for k, v in r.headers.items()

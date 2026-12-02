@@ -38,6 +38,7 @@ finally:
 TMP_BASE = os.environ.get("PORTS_TEST_TMP", "/mnt/workspace/tmp")
 NEW_PORT = 45678
 DENIED_PORT = 45679
+LATE_PORT = 45680
 
 
 class FakeHeaders(dict):
@@ -145,16 +146,17 @@ class GatewayCacheRefresh(unittest.TestCase):
         self.registry_fetches = 0
 
         self._patch(gateway, "DENY_FILE", self.deny_file)
-        self._patch(gateway, "REGISTERED_FILE",
-                    os.path.join(self.tmp, "ports.registered.json"))
         self._patch(gateway, "CACHE_SECONDS", 60)  # only force can refresh
         self._patch(gateway, "FORCED_REFRESH_MIN", 1.0)
         self._patch(gateway.urllib.request, "urlopen",
                     side_effect=self._endpoint)
         gateway._favicon_cache.clear()
         gateway._forced_refresh.clear()
+        gateway._forced_refresh_burst.clear()
         gateway._cache.update(t=0.0, allow=set(gateway.FALLBACK_PORTS))
         self.addCleanup(gateway._favicon_cache.clear)
+        self.addCleanup(gateway._forced_refresh.clear)
+        self.addCleanup(gateway._forced_refresh_burst.clear)
 
     def _write_deny(self, ports):
         with open(self.deny_file, "w") as f:
@@ -235,6 +237,55 @@ class GatewayCacheRefresh(unittest.TestCase):
         self.registry_ports = [NEW_PORT]
         self.assertTrue(gateway.port_allowed(NEW_PORT))
         self.assertEqual(self.registry_fetches - before, 1)
+
+    def test_many_unknown_ports_capped_by_global_burst(self):
+        # 50 distinct unknown ports must not cause 50 blocking registry+lease
+        # fetches: the global bucket admits at most FORCED_REFRESH_GLOBAL_MAX
+        # in one window; the rest answer from the cached snapshot. A wide
+        # test window removes wall-clock flakiness from the assertion.
+        self._patch(gateway, "FORCED_REFRESH_WINDOW", 100)
+        before = self._seed_snapshot_without(NEW_PORT)
+        for port in range(46000, 46050):
+            self.assertFalse(gateway.port_allowed(port))
+        fetches = self.registry_fetches - before
+        self.assertGreaterEqual(fetches, 1)
+        self.assertLessEqual(fetches, gateway.FORCED_REFRESH_GLOBAL_MAX)
+
+    def test_saturated_global_burst_makes_no_fetch(self):
+        before = self._seed_snapshot_without(NEW_PORT)
+        self.registry_ports = [NEW_PORT]  # the lease now exists
+        gateway._forced_refresh_burst.extend(
+            [time.time()] * gateway.FORCED_REFRESH_GLOBAL_MAX)
+        self.assertFalse(gateway.port_allowed(NEW_PORT))
+        self.assertEqual(self.registry_fetches - before, 0)
+
+    def test_new_port_refreshes_after_global_burst_window_elapses(self):
+        before = self._seed_snapshot_without(NEW_PORT)
+        for port in range(46000, 46000 + gateway.FORCED_REFRESH_GLOBAL_MAX + 2):
+            self.assertFalse(gateway.port_allowed(port))
+        saturated = self.registry_fetches
+        self.assertEqual(saturated - before, gateway.FORCED_REFRESH_GLOBAL_MAX)
+
+        self.registry_ports = [LATE_PORT]
+        # Roll the rolling window forward without sleeping.
+        gateway._forced_refresh_burst[:] = [
+            t - gateway.FORCED_REFRESH_WINDOW - 1
+            for t in gateway._forced_refresh_burst]
+        with patch.object(gateway, "_load_profiles", return_value={}), \
+             patch.object(gateway, "port_session", return_value=FakeProxySession()), \
+             patch.object(gateway.web, "StreamResponse", FakeStreamResponse):
+            response = asyncio.run(gateway.gw(FakeRequest(LATE_PORT)))
+        self.assertEqual(response.status, 200)
+        self.assertEqual(self.registry_fetches - saturated, 1)
+
+    def test_denied_port_stays_403_with_saturated_global_burst(self):
+        self._write_deny([DENIED_PORT])
+        before = self._seed_snapshot_without(DENIED_PORT)
+        self.registry_ports = [DENIED_PORT]
+        gateway._forced_refresh_burst.extend(
+            [time.time()] * gateway.FORCED_REFRESH_GLOBAL_MAX)
+        self.assertFalse(gateway.port_allowed(DENIED_PORT))
+        self.assertEqual(self.registry_fetches - before, 0)
 
     def test_unreadable_deny_list_keeps_fail_closed_after_forced_refresh(self):
         self._seed_snapshot_without(NEW_PORT)
