@@ -363,8 +363,11 @@ class LeaseService:
             import portslib
             import socket as _socket
             reg = portslib.load_registry()
-            rows = portslib.merge(reg, portslib.load_dynamic(),
-                                  portslib.load_registered(), set())
+            # M-535: merge() drops every dynamic/registered row whose port is
+            # not in `listening`; passing an empty set hid all live ports from
+            # the Ports page and the palette. merged_rows() reads the real
+            # listener set.
+            rows = portslib.merged_rows(reg)
             entries = [{"id": r.get("id"), "port": r.get("port"),
                         "title": (r.get("portal") or {}).get("title") or r.get("id"),
                         "group": r.get("app")}

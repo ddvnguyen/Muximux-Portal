@@ -370,6 +370,19 @@ def merge(reg, dynamic_entries, registered_entries, listening):
     return rows
 
 
+def merged_rows(reg=None, listening=None):
+    """The rows the portal shows: static + live dynamic + live registered.
+
+    `listening` defaults to the real listener set. Callers that passed an
+    empty set silently dropped every dynamic and registered entry (M-535),
+    so the default is the only safe one.
+    """
+    reg = reg if reg is not None else load_registry()
+    if listening is None:
+        listening = ss_listen()
+    return merge(reg, load_dynamic(), load_registered(), listening)
+
+
 # ---------------------------------------------------------------- alloc
 
 def taken_ports(reg, root=None, listen=None):
