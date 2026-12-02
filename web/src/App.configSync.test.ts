@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/svelte';
 import type { App, Config } from './lib/types';
+import { resetSplit } from './lib/splitStore.svelte';
 
 // App shell wiring around configSync: the login path, the save path, live
 // pushes and the cleared-hash route. Heavy children are stubbed.
@@ -150,6 +151,9 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  // splitState is module-level, so a split-view test would otherwise leak
+  // its panels into the next test's routing.
+  resetSplit();
   for (const [type, l] of windowListeners) globalThis.removeEventListener(type, l);
   vi.restoreAllMocks();
 });
@@ -203,6 +207,99 @@ describe('App live push', () => {
     ws.reconnect[0]();
     await waitFor(() => expect(api.fetchConfig.mock.calls.length).toBe(calls + 1));
     expect(docker.refreshDockerState).toHaveBeenCalled();
+  });
+});
+
+describe('App live push with a pending unmatched route', () => {
+  const pushedHealth = { enabled: true, interval: '1m', timeout: '5s' };
+  // slugify('Lease :45996') === 'lease-45996'
+  const leaseAppName = 'Lease :45996';
+
+  // Hidden frames of visited apps stay in the DOM, so check the wrapper
+  // Svelte sets visible/hidden on rather than the frame's presence alone.
+  function frameVisible(testId: string): boolean {
+    const wrapper = screen.queryByTestId(testId)?.parentElement;
+    return !!wrapper && !wrapper.getAttribute('style')?.includes('hidden');
+  }
+
+  it('resolves an unmatched hash once a pushed config adds the app, without a reload', async () => {
+    await loggedIn();
+    setHash('#a');
+    await screen.findByTestId('frame-a');
+
+    // The palette navigates to a port lease whose Muximux app does not exist
+    // in this page's config yet: the route is remembered but nothing switches.
+    setHash('#lease-45996');
+    expect(frameVisible('frame-a')).toBe(true);
+    expect(screen.queryByTestId(`frame-${leaseAppName}`)).toBeNull();
+
+    const pushed = makeConfig({
+      apps: [makeApp('a'), makeApp('b'), makeApp(leaseAppName)],
+      health: pushedHealth,
+    });
+    api.fetchConfig.mockResolvedValueOnce(pushed);
+    ws.handlers.get('config_updated')!({});
+
+    await screen.findByTestId(`frame-${leaseAppName}`, {}, { timeout: 5000 });
+    expect(frameVisible(`frame-${leaseAppName}`)).toBe(true);
+    expect(frameVisible('frame-a')).toBe(false);
+    expect(screen.queryByTestId('splash')).toBeNull();
+    expect(location.hash).toBe('#lease-45996');
+  });
+
+  it('does not re-select when an unrelated push arrives for an already matched hash', async () => {
+    await loggedIn();
+    setHash('#a');
+    await screen.findByTestId('frame-a');
+
+    const pushed = makeConfig({ apps: [makeApp('a'), makeApp('b')], health: pushedHealth });
+    api.fetchConfig.mockResolvedValueOnce(pushed);
+    ws.handlers.get('config_updated')!({});
+    await waitFor(() => expect(health.restartHealthPolling).toHaveBeenLastCalledWith(pushed.health));
+
+    expect(screen.getByTestId('frame-a')).toBeTruthy();
+    expect(screen.queryByTestId('frame-b')).toBeNull();
+    expect(screen.queryByTestId('splash')).toBeNull();
+    expect(location.hash).toBe('#a');
+  });
+
+  it('leaves Settings alone when a pushed config could now match the pending hash', async () => {
+    await loggedIn();
+    setHash('#a');
+    await screen.findByTestId('frame-a');
+    setHash('#lease-45996');
+    await openSettings();
+    expect(screen.getByTestId('settings')).toBeTruthy();
+
+    const pushed = makeConfig({
+      apps: [makeApp('a'), makeApp('b'), makeApp(leaseAppName)],
+      health: pushedHealth,
+    });
+    api.fetchConfig.mockResolvedValueOnce(pushed);
+    ws.handlers.get('config_updated')!({});
+    await waitFor(() => expect(health.restartHealthPolling).toHaveBeenLastCalledWith(pushed.health));
+
+    expect(screen.getByTestId('settings')).toBeTruthy();
+    expect(screen.queryByTestId(`frame-${leaseAppName}`)).toBeNull();
+    expect(location.hash).toBe('#settings');
+  });
+
+  it('keeps a split view intact when an unrelated push arrives', async () => {
+    await loggedIn();
+    setHash('#a+b');
+    // Each visited app renders in both panes (one hidden per pane).
+    expect(await screen.findAllByTestId('frame-a')).toHaveLength(2);
+    expect(await screen.findAllByTestId('frame-b')).toHaveLength(2);
+
+    const pushed = makeConfig({ apps: [makeApp('a'), makeApp('b')], health: pushedHealth });
+    api.fetchConfig.mockResolvedValueOnce(pushed);
+    ws.handlers.get('config_updated')!({});
+    await waitFor(() => expect(health.restartHealthPolling).toHaveBeenLastCalledWith(pushed.health));
+
+    expect(await screen.findAllByTestId('frame-a')).toHaveLength(2);
+    expect(await screen.findAllByTestId('frame-b')).toHaveLength(2);
+    expect(screen.queryByTestId('splash')).toBeNull();
+    expect(location.hash).toBe('#a+b');
   });
 });
 

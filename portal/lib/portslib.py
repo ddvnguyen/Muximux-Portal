@@ -20,7 +20,13 @@ ENV_HOME = "PORTS_HOME"
 # M-568: PORTAL_CONFIG_DIR points at the persistent site-config dir; it
 # takes precedence over PORTS_HOME so the registry follows the config.
 ENV_CONFIG_DIR = "PORTAL_CONFIG_DIR"
-APPS = {"dsh", "mmx", "moct", "multica", "hydra", "agents", "freebuff"}
+# Without either env var, bin/ports must read the same files as the services
+# (which run with PORTAL_CONFIG_DIR=/mnt/workspace/portal-config). Keep this
+# in step with the deployed config dir; a different default makes a bare
+# `bin/ports list --json` report a stale/empty registry.
+DEFAULT_HOME = "/mnt/workspace/portal-config"
+APPS = {"dsh", "mmx", "moct", "multica", "hydra", "agents", "freebuff",
+        "paperclip", "omnilogue"}
 LANES = {"x", "z", "none"}
 TABS = {True, False, "auto"}
 ID_RE = re.compile(r"^([a-z][a-z0-9]*)(?:-([a-z0-9]+))?\.([a-z][a-z0-9]*)(?:\[[^\]]+\])?$")

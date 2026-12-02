@@ -71,6 +71,14 @@ DENY_FILE = os.environ.get("PORTAL_GW_DENY_FILE") or os.path.join(CONFIG_DIR, "p
 REGISTERED_FILE = os.path.join(CONFIG_DIR, "ports.registered.json")
 FALLBACK_PORTS = {3701, 9090}
 CACHE_SECONDS = 5
+# M-702: a lease can open after the 5s allowlist snapshot was taken, so the
+# iframe's first request 403s until the snapshot expires. On a cache miss the
+# gateway forces ONE fresh snapshot before refusing. Keyed per port and
+# bounded, so a burst for one unknown port (or a denied port) cannot consume
+# the refresh window of a different port that just opened.
+FORCED_REFRESH_MIN = 1.0
+FORCED_REFRESH_MAX_PORTS = 256
+_forced_refresh = {}  # port -> last forced-refresh time
 
 def _portal_hosts():
     """Portal hostnames without placeholders (M-547).
@@ -255,6 +263,32 @@ def allowed_ports():
               flush=True)
         _cache["t"] = time.time()
     return _cache["allow"]
+
+
+def port_allowed(port):
+    """Single allowlist gate for gateway and favicon requests (M-702).
+
+    A miss can be a race with POST /ports/v1/open: the lease exists but the
+    cached snapshot predates it. Refresh once (rate-limited per port) before
+    refusing so the first click renders without a reload. The deny list still
+    wins: allowed_ports() subtracts it on every refresh and keeps the
+    last-known set if it is unreadable. A failed refresh keeps the stale
+    cache, exactly as allowed_ports() already does.
+    """
+    allowed = allowed_ports()
+    if port in allowed:
+        return True
+    now = time.time()
+    if now - _forced_refresh.get(port, 0.0) >= FORCED_REFRESH_MIN:
+        _forced_refresh[port] = now
+        if len(_forced_refresh) > FORCED_REFRESH_MAX_PORTS:
+            oldest = sorted(_forced_refresh, key=_forced_refresh.get)[
+                :len(_forced_refresh) - FORCED_REFRESH_MAX_PORTS]
+            for stale_port in oldest:
+                del _forced_refresh[stale_port]
+        _cache["t"] = 0.0  # invalidate so allowed_ports() really re-fetches
+        allowed = allowed_ports()
+    return port in allowed
 
 
 def _load_profiles():
@@ -1056,7 +1090,7 @@ async def gw(request):
         return web.Response(status=503, text="portal-gw: no origin hosts configured (PORTAL_CONFIG_DIR)")
     port = int(request.match_info["port"])
     rest = "/" + request.match_info.get("rest", "")
-    if port not in allowed_ports():
+    if not port_allowed(port):
         return web.Response(status=403, text="port denied")
     _method = request.method.upper()
     _is_ws = request.headers.get("Upgrade", "").lower() == "websocket"
@@ -1314,7 +1348,7 @@ async def favicon(request):
     tab silently falls back to its letter.
     """
     port = int(request.match_info["port"])
-    if port not in allowed_ports():
+    if not port_allowed(port):
         return web.Response(status=403, text="port denied")
     now = time.time()
     cached = _favicon_cache.get(port)
