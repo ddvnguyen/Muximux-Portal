@@ -334,7 +334,15 @@
   };
 
   function resyncConfig() {
-    void applyServerConfig(fetchConfig, shellState(), shellActions, shellDeps);
+    void applyServerConfig(fetchConfig, shellState(), shellActions, shellDeps)
+      .then((next) => {
+        if (!next) return;
+        // M-535: a port lease creates its Muximux app after this page loaded,
+        // so the #lease-<port> hash the palette navigated to matched nothing
+        // and the splash stayed up until a manual reload. The pushed config is
+        // in now, so resolve the hash again.
+        if (showSplash && location.hash.length > 1) selectAppFromHash();
+      });
   }
 
   // config_updated carries no payload: refetch GET /api/config (filtered

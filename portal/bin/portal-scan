@@ -2,7 +2,11 @@
 """portal-scan — find listening TCP ports whose process matches dynamic-rules.tsv, write dynamic.tsv, resync on change.
 Only matching processes become reachable (as portal.<domain>/p/<port>/). Everything else stays closed."""
 import re, subprocess, os, sys
-ROOT = "/mnt/workspace/portal"
+HERE = os.path.dirname(os.path.realpath(__file__))
+# Data root (dynamic-rules.tsv, services.tsv, dynamic.tsv); PORTAL_ROOT lets a
+# test point it at a scratch dir. The library always comes from the install.
+ROOT = os.environ.get("PORTAL_ROOT") or os.path.dirname(HERE)
+LIB = os.path.join(os.path.dirname(HERE), "lib")
 DENY = {22, 53, 2019, 2020, 2021, 2022, 3720, 3721, 5432, 5900, 6379, 9222, 9230, 55432, 55433, 55499}
 rules = []
 for l in open(f"{ROOT}/dynamic-rules.tsv"):
@@ -35,11 +39,18 @@ if rows != old:
 # M-245: also fill ports.dynamic.json from the dynamic families in ports.yaml
 # (same ss pass as above). Runs after the legacy path so a broken ports.yaml
 # never blocks dynamic.tsv; errors exit non-zero and show up in the journal.
-sys.path.insert(0, f"{ROOT}/lib")
+sys.path.insert(0, LIB)
 import portslib  # noqa: E402
-reg = portslib.load_registry(ROOT)
+
+# M-535: ports.yaml, ports.registered.json and ports.dynamic.json live in
+# portslib.home() (PORTAL_CONFIG_DIR since M-568), not in the install ROOT.
+# Writing the scan result to ROOT left every dynamic entry invisible to the
+# gateway, the lease API and the Ports page, so a live port could not be
+# opened at all.
+home = portslib.home()
+reg = portslib.load_registry(home)
 listen = portslib.ss_listen(ss_out)
 portslib.write_json_atomic(
-    f"{ROOT}/{portslib.DYNAMIC_FILE}",
+    os.path.join(home, portslib.DYNAMIC_FILE),
     {"generated_at": portslib.ts(), "entries": portslib.scan_dynamic(reg, listen)},
 )
