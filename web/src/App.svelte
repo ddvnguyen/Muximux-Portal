@@ -340,8 +340,14 @@
         // M-535: a port lease creates its Muximux app after this page loaded,
         // so the #lease-<port> hash the palette navigated to matched nothing
         // and the splash stayed up until a manual reload. The pushed config is
-        // in now, so resolve the hash again.
-        if (showSplash && location.hash.length > 1) selectAppFromHash();
+        // in now, so resolve the hash again. Keep that splash path intact;
+        // otherwise only re-resolve a hash still pending and unmatched, and
+        // never while Settings (or Logs) owns the view.
+        if (showSplash && location.hash.length > 1) {
+          selectAppFromHash();
+        } else if (pendingUnmatchedHash && pendingUnmatchedHash === location.hash && !showSettings && !showLogs) {
+          selectAppFromHash();
+        }
       });
   }
 
@@ -467,6 +473,7 @@
       } else {
         // Hash cleared (e.g. navigating to /): go home.
         currentNavHash = '';
+        pendingUnmatchedHash = null;
         showLogs = false;
         if (splitState.panels[0] || splitState.panels[1]) resetSplit();
         showSplash = true;
@@ -848,6 +855,15 @@
   // (replaceState -- no new entry).
   let currentNavHash = '';
 
+  // M-702: a hash that pointed at no app yet (a port lease creates its app
+  // after this page loaded). Remembered while that unmatched route stays in
+  // the address bar, so a later config push can resolve it once. Opening a
+  // reserved view (Settings/Logs) calls navigateHash(), which clears it
+  // because the new hash differs -- it is NOT parked there, and resync will
+  // not revisit it after the user returns. Plain variable, not $state: only
+  // read/written inside ordinary functions, never in a reactive context.
+  let pendingUnmatchedHash: string | null = null;
+
   // Whether an app frame is the one shown, with nothing covering it.
   function frameVisible(frame: HTMLIFrameElement): boolean {
     return isFrameVisible(frame, {
@@ -880,6 +896,9 @@
       history.replaceState(NAV_STATE, '', newHash);
     }
     currentNavHash = newHash;
+    // Programmatic navigation to a different route retires an old pending
+    // hash; a matched app route rewrites to its own hash, which is fine.
+    if (newHash !== pendingUnmatchedHash) pendingUnmatchedHash = null;
   }
 
   function updateHash() {
@@ -897,6 +916,7 @@
         history.replaceState(NAV_STATE, '', target);
       }
       currentNavHash = '';
+      pendingUnmatchedHash = null;
     }
   }
 
@@ -964,7 +984,16 @@
       if (currentNavHash) currentNavHash = '#' + hash;
     }
     const selected = selectRoute(hash, entryState);
-    if (selected && paths.size) applyHashPaths(paths, apps, deepLinks, baseUrl());
+    if (selected) {
+      // Only an app route resolves a pending app hash. Reserved views park
+      // it: their hash differs from the pending one, so resync cannot act
+      // on it while they own the view.
+      if (hash !== 'settings' && hash !== 'logs') pendingUnmatchedHash = null;
+      if (paths.size) applyHashPaths(paths, apps, deepLinks, baseUrl());
+    } else {
+      // Remember the unmatched route: a later config push may add its app.
+      pendingUnmatchedHash = '#' + hash;
+    }
     return selected;
   }
 

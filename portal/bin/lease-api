@@ -96,8 +96,10 @@ def load_registry_ports():
     try:
         import portslib
         reg = portslib.load_registry()
-        rows = portslib.merge(reg, portslib.load_dynamic(),
-                              portslib.load_registered(), set())
+        # M-702: merge() drops every dynamic/registered row whose port is not
+        # in `listening`; the old empty set hid live leased ports from the
+        # public-host matcher. merged_rows() uses the real listener set.
+        rows = portslib.merged_rows(reg)
         return [{"id": r.get("id"), "port": r.get("port")} for r in rows]
     except Exception as e:
         print(f"ports: registry load failed, public-host matching off: {e}",

@@ -132,17 +132,18 @@ async function watchInAppPaths() {
 watchInAppPaths();
 
 const FAB_SIZE_KEY = "portal.fab.size";
-const FAB_SIZES = { small: 44, medium: 56, large: 68 };
+const FAB_SCALES = { small: 0.8, medium: 1, large: 1.25 };
 function applyFabSize(value) {
-  const size = FAB_SIZES[value] || FAB_SIZES.medium;
-  document.documentElement.style.setProperty("--portal-fab-size", `${size}px`);
-  const fab = document.querySelector('[role="navigation"].fixed.z-40 > button');
+  const scale = FAB_SCALES[value] || FAB_SCALES.medium;
+  document.documentElement.style.setProperty("--portal-fab-scale", `${scale}`);
+  document.documentElement.setAttribute("data-portal-fab-size", value in FAB_SCALES ? value : "medium");
+  const fab = document.querySelector('[role="navigation"].fixed.z-40');
   if (fab) {
-    fab.style.width = `${size}px`;
-    fab.style.height = `${size}px`;
-    fab.style.padding = "0";
-    const icon = fab.querySelector("svg");
-    if (icon) { icon.style.width = `${Math.round(size * 0.43)}px`; icon.style.height = `${Math.round(size * 0.43)}px`; }
+    // Scale the FAB container around its bottom-right corner: no override
+    // of Muximux's own width/height/padding, so light/dark themes keep
+    // their shape and the button stays draggable.
+    fab.style.transform = `scale(${scale})`;
+    fab.style.transformOrigin = "bottom right";
   }
 }
 function syncFabSize() {
@@ -237,6 +238,36 @@ function hideEmptyState(modal) {
   }
 }
 
+function fabSizeRow() {
+  const li = document.createElement("li");
+  li.setAttribute("data-portal-ext", "1");
+  li.style.cssText = "max-width:100%;overflow:hidden;";
+  const btn = document.createElement("button");
+  btn.className = "command-palette-item w-full px-4 min-h-[52px] flex items-center space-x-3 text-start py-3";
+  btn.setAttribute("type", "button");
+  btn.dataset.selected = "false";
+  btn.onmouseenter = () => {
+    palette()?.dlg.querySelectorAll(".command-palette-item").forEach((b) => { b.dataset.selected = "false"; });
+    btn.dataset.selected = "true";
+  };
+  let current = "medium";
+  try { current = localStorage.getItem(FAB_SIZE_KEY) || "medium"; } catch { /* private mode */ }
+  const next = current === "small" ? "medium" : current === "medium" ? "large" : "small";
+  btn.innerHTML =
+    '<div style="flex:none;width:32px;height:32px;border-radius:8px;background:#1f2937;color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:14px;">&#9679;</div>' +
+    '<div style="flex:1;min-width:0;text-align:left;"><div style="font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div>' +
+    '<div style="font-size:13px;opacity:.6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div></div>';
+  btn.children[1].children[0].textContent = `Floating button size: ${current} (switch to ${next})`;
+  btn.children[1].children[1].textContent = "S / M / L, saved in this browser, applied live";
+  btn.addEventListener("click", () => {
+    try { localStorage.setItem(FAB_SIZE_KEY, next); } catch { /* private mode */ }
+    applyFabSize(next);
+    palette()?.dlg.remove();
+  });
+  li.append(btn);
+  return li;
+}
+
 function manageRow() {
   const li = document.createElement("li");
   li.setAttribute("data-portal-ext", "1");
@@ -299,8 +330,10 @@ async function refresh(force) {
         }
       }
     }
-    if (!rows.length) return;
+    const fabQ = (q || "").trim().toLowerCase();
+    if (!rows.length && !fabQ.includes("float") && !fabQ.includes("button") && !fabQ.includes("fab") && !fabQ.includes("size")) return;
     hideEmptyState(p.modal);
+    rows.push(fabSizeRow());
     rows.push(manageRow());
     let list = p.list;
     if (!list || !p.modal.contains(list)) {

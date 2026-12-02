@@ -1,4 +1,4 @@
-// pgw service worker (M-323): maps controlled app clients to /p/<port>/ and rewrites root-absolute requests.
+// pgw service worker (M-323/M-375): maps controlled app clients to /p/<port>/ and rewrites root-absolute requests.
 const map = new Map();
 let loaded = null;
 function load() { return loaded || (loaded = caches.open('pgw').then(c => c.match('/pgw-map')).then(r => r ? r.json() : {}).then(o => { for (const k in o) if (!map.has(k)) map.set(k, o[k]); }).catch(() => {})); }
@@ -32,6 +32,31 @@ async function portFor(e) {
 self.addEventListener('fetch', e => {
   const u = new URL(e.request.url);
   if (u.origin !== location.origin) return; // M-341: cross-origin (fonts, CDNs) skips the SW round-trip entirely
+  // M-375: document HTML keeps its /p/<port>/ prefix for keep_path apps
+  // (Paperclip boots its router under the prefix). The upstream page then
+  // emits /assets/* (no prefix); our map has no client yet on first load,
+  // so route those by the navigation Referer instead of passing through.
+  if (!u.pathname.match(PRE) && !e.clientId) {
+    let rm = null;
+    if (e.request.referrer) {
+      try { rm = new URL(e.request.referrer).pathname.match(PRE); } catch { /* fall through */ }
+    }
+    if (rm && rm[1]) {
+      // M-502: fetch() rejects on network error; a bare promise would make
+      // this handler resolve undefined ("Failed to convert value to
+      // 'Response'"). Await and always resolve a Response. On failure fall
+      // back to the plain request: portal-front rewrites root-relative URLs
+      // by Referer server-side, so the asset still loads.
+      e.respondWith((async () => {
+        try { return await fetch('/p/' + rm[1] + u.pathname + u.search, e.request); }
+        catch (err) {
+          try { return await fetch(e.request); }
+          catch (err2) { return new Response('pgw referer-route fetch failed: ' + err2, { status: 598 }); }
+        }
+      })());
+      return;
+    }
+  }
   const m = u.pathname.match(PRE);
   if (m) {
     if (e.request.mode === 'navigate') {

@@ -19,6 +19,15 @@ class GatewayApps(unittest.TestCase):
         self.assertTrue(app["allow_deep_links"])
         self.assertFalse(app["proxy"])
 
+    def test_unclaimed_gateway_app_also_gets_deep_links(self):
+        # M-502: path tracking covers every portal app, so an app without a
+        # claims entry (Cockpit, Grafana, ...) must keep the Muximux flag too.
+        ports = b'[{"id":"Cockpit","app":"system","port":9090,"source":"static","portal":{"tab":true,"title":"Cockpit"}}]'
+        with patch.object(sync.subprocess, "check_output", return_value=ports):
+            app = next(x for x in sync.desired("proxy") if x["name"] == "Cockpit")
+        self.assertEqual(app["url"], "/p/9090/")
+        self.assertTrue(app["allow_deep_links"])
+
     def test_gateway_app_gets_favicon_icon(self):
         ports = b'[{"id":"dsh-z.web","app":"dsh","port":3180,"source":"static","portal":{"tab":true,"title":"DSH-Z"}}]'
         with patch.object(sync.subprocess, "check_output", return_value=ports), \
