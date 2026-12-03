@@ -196,6 +196,31 @@ function palette() {
   let list = modal.querySelector("ul, ol");
   return { dlg, modal, input, list };
 }
+/* M-714: close the palette through Muximux's own close path. Removing the
+ * dialog node directly leaves App.svelte's showCommandPalette stuck true, so
+ * the next Ctrl+K is a no-op until the user presses Escape, and the focus
+ * trap never runs its destroy hook (background stays inert). Clicking the
+ * backdrop invokes its onclose handler (showCommandPalette = false) and lets
+ * Svelte unmount the dialog; Escape is the keyboard equivalent and
+ * dlg.remove() only the last resort. */
+function closePalette() {
+  const dlg = document.querySelector('[role="dialog"]');
+  if (!dlg) return;
+  const backdrop = dlg.classList && dlg.classList.contains("command-palette-backdrop")
+    ? dlg
+    : dlg.querySelector(".command-palette-backdrop");
+  if (backdrop && typeof backdrop.click === "function") {
+    backdrop.click();
+    return;
+  }
+  const input = dlg.querySelector(".command-palette-input");
+  if (input && typeof KeyboardEvent !== "undefined") {
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    return;
+  }
+  dlg.remove();
+}
+
 function resultItem(port, title, sub, denied, action) {
   const li = document.createElement("li");
   li.setAttribute("data-portal-ext", "1");
@@ -251,7 +276,7 @@ function manageRow() {
   btn.children[1].children[0].textContent = "Manage local ports";
   btn.children[1].children[1].textContent = "table, live status, saved profiles";
   btn.addEventListener("click", () => {
-    document.querySelector('[role="dialog"]')?.remove();
+    closePalette();
     location.hash = "#/ports";
   });
   li.append(btn);
@@ -278,7 +303,7 @@ async function refresh(force) {
     const ql = (q || "").trim().toLowerCase();
     const rows = [];
     if (deep) rows.push(resultItem(deep.claim.port, "Open Multica link", "opens this page in the portal", false, () => {
-      p.dlg.remove();
+      closePalette();
       openClaim(deep.claim, deep.path);
     }));
     if (port != null) {
@@ -327,7 +352,6 @@ async function refresh(force) {
   }
 }
 async function openPort(port) {
-  const dlg = document.querySelector('[role="dialog"]');
   try {
     const res = await fetch("/ports/v1/open", {
       method: "POST",
@@ -341,7 +365,7 @@ async function openPort(port) {
     }
     if (body.error) { alert(`Could not open :${port}: ${body.error}`); return; }
     if (body && body.lease) {
-      if (dlg) dlg.remove();
+      closePalette();
       try {
         const proto = location.protocol === "https:" ? "wss:" : "ws:";
         const ws = new WebSocket(`${proto}//${location.host}/lease/v1/ws?session=${encodeURIComponent(sid)}`);
