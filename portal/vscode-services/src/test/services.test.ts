@@ -81,15 +81,14 @@ describe('user state round-trip', () => {
 });
 
 describe('validatePort', () => {
-  it('accepts normal ports', () => {
+  it('accepts any port 1-65535 with no deny list (plan v4 Q3)', () => {
     assert.equal(validatePort(4320), null);
     assert.equal(validatePort(3181), null);
+    assert.equal(validatePort(22), null);
+    assert.equal(validatePort(8096), null);
   });
 
-  it('rejects infra and out-of-range ports', () => {
-    assert.ok(validatePort(22));
-    assert.ok(validatePort(8096));
-    assert.ok(validatePort(9223));
+  it('rejects out-of-range ports', () => {
     assert.ok(validatePort(0));
     assert.ok(validatePort(70000));
     assert.ok(validatePort(NaN));

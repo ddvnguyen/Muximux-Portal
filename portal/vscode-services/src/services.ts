@@ -126,11 +126,10 @@ export function findService(
   return services.find((s) => s.name === name);
 }
 
-/** Port allowlist for "open by number": 1-65535 except the deny list. */
-const DENY = new Set([
-  22, 2375, 2376, 5432, 6379, 6380, 45001, 3720, 3725, 3726, 3730, 3731,
-  3735, 3738, 8096, 9223,
-]);
+/** Port allowlist for "open by number": 1-65535 with no deny list.
+ *  Per plan v4 Q3 the Owner chose "any port means any port"; the portal's
+ *  deny list is intentionally NOT applied. */
+const DENY = new Set<number>([]);
 
 export function validatePort(port: number): string | null {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
