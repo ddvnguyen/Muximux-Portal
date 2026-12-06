@@ -9,7 +9,7 @@
     "vscode": "^1.85.0"
   },
   "categories": ["Other"],
-  "activationEvents": ["onCommand:services.openPort"],
+  "activationEvents": ["onCommand:services.openPort", "onView:services.sidebar"],
   "main": "./out/extension.js",
   "contributes": {
     "commands": [
@@ -20,8 +20,30 @@
       {
         "command": "services.openService",
         "title": "Services: Open Named Service..."
+      },
+      {
+        "command": "services.openAccess",
+        "title": "Services: Open Access Address..."
       }
-    ]
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "services",
+          "title": "Services",
+          "icon": "resources/services.svg"
+        }
+      ]
+    },
+    "views": {
+      "services": [
+        {
+          "id": "services.sidebar",
+          "name": "Services",
+          "type": "tree"
+        }
+      ]
+    }
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",

@@ -92,11 +92,11 @@ function browserHtml(
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${cspSource} data:; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; connect-src ${cspSource};">
 <style>
 html,body{margin:0;height:100%;background:#111;color:#eee;font:14px system-ui;overflow:hidden}
-#bar{display:flex;gap:6px;align-items:center;padding:6px;background:#1c1c1c}
-#bar button{background:#333;color:#eee;border:1px solid #555;border-radius:6px;padding:4px 10px;cursor:pointer}
+#bar{display:flex;gap:4px;align-items:center;padding:4px 6px;background:rgba(28,28,28,.85);position:absolute;top:0;left:0;right:0;z-index:2;opacity:.35;transition:opacity .15s}
+#bar:hover{opacity:1}
+#bar button{background:#333;color:#eee;border:1px solid #555;border-radius:4px;padding:2px 8px;cursor:pointer;font:12px system-ui}
 #bar button:hover{background:#444}
-#addr{flex:1;background:#111;color:#eee;border:1px solid #555;border-radius:6px;padding:4px 8px;font:13px monospace}
-#stage{position:relative;height:calc(100vh - 41px);display:flex;align-items:center;justify-content:center}
+#stage{position:relative;height:100vh;display:flex;align-items:center;justify-content:center;overflow:hidden}
 #shot{max-width:100%;max-height:100%;cursor:text;image-rendering:auto}
 #status{position:absolute;bottom:8px;left:8px;background:rgba(0,0,0,.6);padding:2px 8px;border-radius:6px;font-size:12px}
 </style>
@@ -105,8 +105,6 @@ html,body{margin:0;height:100%;background:#111;color:#eee;font:14px system-ui;ov
 <button id="back" title="Back">←</button>
 <button id="fwd" title="Forward">→</button>
 <button id="reload" title="Reload">⟳</button>
-<input id="addr" value="http://127.0.0.1:${port}${(urlPath || '/').replace(/"/g, '&quot;')}" spellcheck="false">
-<button id="go">Go</button>
 <button id="mode" title="Switch to direct frame">direct</button>
 </div>
 <div id="stage"><img id="shot" alt="page"><div id="status">connecting…</div></div>
@@ -114,7 +112,6 @@ html,body{margin:0;height:100%;background:#111;color:#eee;font:14px system-ui;ov
 const vs = acquireVsCodeApi();
 const shot = document.getElementById('shot');
 const status = document.getElementById('status');
-const addr = document.getElementById('addr');
 let scale = 1, imgW = 0, imgH = 0;
 function toPage(e){ const r = shot.getBoundingClientRect(); return { x: Math.round((e.clientX - r.left) * scale), y: Math.round((e.clientY - r.top) * scale) }; }
 window.addEventListener('message', (ev) => {
@@ -123,7 +120,6 @@ window.addEventListener('message', (ev) => {
     shot.src = 'data:image/jpeg;base64,' + m.png;
     if (typeof m.width === 'number' && m.width > 0) { imgW = m.width; imgH = m.height; scale = imgW / shot.clientWidth; }
     status.textContent = m.url || '';
-    try { addr.value = m.url || addr.value; } catch (e) {}
   } else if (m && m.type === 'status') { status.textContent = String(m.text || ''); }
 });
 shot.addEventListener('load', () => { if (shot.naturalWidth) { scale = shot.naturalWidth / shot.clientWidth; } });
@@ -131,13 +127,11 @@ shot.addEventListener('click', (e) => { const p = toPage(e); vs.postMessage({ ty
 shot.addEventListener('mousemove', (e) => { if (e.buttons) { const p = toPage(e); vs.postMessage({ type: 'move', x: p.x, y: p.y }); } });
 shot.addEventListener('wheel', (e) => { e.preventDefault(); const p = toPage(e); vs.postMessage({ type: 'wheel', x: p.x, y: p.y, deltaY: e.deltaY }); }, { passive: false });
 document.addEventListener('keydown', (e) => {
-  if (e.target === addr) { if (e.key === 'Enter') { vs.postMessage({ type: 'go', url: addr.value }); } return; }
   e.preventDefault(); vs.postMessage({ type: 'key', key: e.key });
 });
 document.getElementById('back').addEventListener('click', () => vs.postMessage({ type: 'back' }));
 document.getElementById('fwd').addEventListener('click', () => vs.postMessage({ type: 'fwd' }));
 document.getElementById('reload').addEventListener('click', () => vs.postMessage({ type: 'reload' }));
-document.getElementById('go').addEventListener('click', () => vs.postMessage({ type: 'go', url: addr.value }));
 document.getElementById('mode').addEventListener('click', () => vs.postMessage({ type: 'toDirect' }));
 window.addEventListener('multica:navigate', (ev) => {
   const detail = ev.detail;
@@ -460,8 +454,61 @@ async function handleWebviewMessage(
   }
 }
 
+class ServiceNode extends vscode.TreeItem {
+  constructor(
+    public readonly label: string,
+    public readonly port: number,
+    public readonly mode: 'browser' | 'direct',
+    public readonly urlPath: string,
+  ) {
+    super(`${label}  :${port}`, vscode.TreeItemCollapsibleState.None);
+    this.command = {
+      command: 'services.openServiceByName',
+      title: 'Open',
+      arguments: [this],
+    };
+    this.tooltip = `Open ${label} on port ${port}`;
+    this.iconPath = new vscode.ThemeIcon('globe');
+  }
+}
+
+class ServicesTreeProvider implements vscode.TreeDataProvider<ServiceNode> {
+  private _onDidChange = new vscode.EventEmitter<ServiceNode | undefined>();
+  readonly onDidChangeTreeData = this._onDidChange.event;
+  getTreeItem(e: ServiceNode): vscode.TreeItem { return e; }
+  getChildren(): ServiceNode[] {
+    try {
+      const services = loadServices();
+      return services.map((s) =>
+        new ServiceNode(s.name || `:${s.port}`, s.port, s.mode, s.servicePath),
+      );
+    } catch {
+      return [];
+    }
+  }
+  refresh(): void { this._onDidChange.fire(undefined); }
+}
+
 export function activate(context: vscode.ExtensionContext): void {
+  // Activity bar side bar + status bar indicator (owner review: make the
+  // extension visible in the activity bar and show an access indicator).
+  const treeProvider = new ServicesTreeProvider();
+  const treeView = vscode.window.createTreeView('services.sidebar', {
+    treeDataProvider: treeProvider,
+  });
+  const statusItem = vscode.window.createStatusBarItem(
+    vscode.StatusBarAlignment.Left,
+    90,
+  );
+  statusItem.name = 'Services';
+  statusItem.text = '$(globe) Services';
+  statusItem.tooltip = 'Services: open any localhost port in a tab. Click to choose an access address.';
+  statusItem.command = 'services.openAccess';
+  statusItem.show();
+
   context.subscriptions.push(
+    treeView,
+    statusItem,
     vscode.commands.registerCommand('services.openPort', async () => {
       const raw = await vscode.window.showInputBox({
         prompt: 'Port to open on ddv-server localhost (1-65535)',
@@ -525,7 +572,23 @@ export function activate(context: vscode.ExtensionContext): void {
         svc.title || svc.name,
       );
     }),
+    vscode.commands.registerCommand('services.openServiceByName', async (node: ServiceNode) => {
+      if (!node) { return; }
+      await openTab(context, node.port, node.urlPath, node.mode, node.label);
+    }),
+    vscode.commands.registerCommand('services.openAccess', async () => {
+      const pick = await vscode.window.showQuickPick(
+        [
+          { label: 'code.ddvnguyen.com', description: 'Cloudflare (internet)', url: 'https://code.ddvnguyen.com' },
+          { label: 'tailnet address', description: 'Fast path on the tailnet', url: 'http://ddv-server:8096' },
+        ],
+        { placeHolder: 'Open code-server at...' },
+      );
+      if (!pick) { return; }
+      await vscode.env.openExternal(vscode.Uri.parse(pick.url));
+    }),
   );
+  treeProvider.refresh();
 }
 
 export function deactivate(): void {
