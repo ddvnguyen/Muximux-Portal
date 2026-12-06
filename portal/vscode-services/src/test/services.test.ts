@@ -1,0 +1,97 @@
+// services.test.ts — unit tests for registry parsing and port validation.
+// Run: npm test (node --test on compiled output).
+
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import {
+  loadServices,
+  parseRow,
+  readUserState,
+  validatePort,
+  writeUserState,
+} from '../services.js';
+
+describe('parseRow', () => {
+  it('parses a full row', () => {
+    const row = parseRow('freebuff\t4320\tAgents\tFreebuff Desktop\tcontrol UI\t/\t');
+    assert.ok(row);
+    assert.equal(row.name, 'freebuff');
+    assert.equal(row.port, 4320);
+    assert.equal(row.group, 'Agents');
+    assert.equal(row.servicePath, '/');
+  });
+
+  it('defaults empty path to /', () => {
+    const row = parseRow('x\t1234\tG\tT\tD\t');
+    assert.ok(row);
+    assert.equal(row.servicePath, '/');
+  });
+
+  it('rejects comments, blanks, bad ports', () => {
+    assert.equal(parseRow('# c\t1'), null);
+    assert.equal(parseRow(''), null);
+    assert.equal(parseRow('   '), null);
+    assert.equal(parseRow('x\tnotaport'), null);
+    assert.equal(parseRow('x\t99999'), null);
+    assert.equal(parseRow('x'), null);
+  });
+});
+
+describe('loadServices', () => {
+  it('loads tsv and overlays user mode', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'svc-'));
+    const tsv = path.join(dir, 'services.tsv');
+    fs.writeFileSync(
+      tsv,
+      '# name\tport\ngrafana\t3000\tHydra\tGrafana\tdash\t/\n# comment\n\nfreebuff\t4320\tAgents\tFB\tui\t/fb\n',
+    );
+    const got = loadServices(tsv, { grafana: { mode: 'direct' } });
+    assert.equal(got.length, 2);
+    assert.equal(got[0].name, 'grafana');
+    assert.equal(got[0].mode, 'direct');
+    assert.equal(got[1].name, 'freebuff');
+    assert.equal(got[1].mode, 'browser');
+    assert.equal(got[1].servicePath, '/fb');
+  });
+
+  it('returns [] when the file is missing', () => {
+    assert.deepEqual(loadServices('/nonexistent/services.tsv', {}), []);
+  });
+});
+
+describe('user state round-trip', () => {
+  it('writes and reads back', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'svc-'));
+    const file = path.join(dir, 'services.json');
+    writeUserState({ dsh: { mode: 'direct', servicePath: '/x' } }, file);
+    assert.deepEqual(readUserState(file), {
+      dsh: { mode: 'direct', servicePath: '/x' },
+    });
+  });
+
+  it('returns {} on corrupt json', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'svc-'));
+    const file = path.join(dir, 'services.json');
+    fs.writeFileSync(file, 'not json{{{');
+    assert.deepEqual(readUserState(file), {});
+  });
+});
+
+describe('validatePort', () => {
+  it('accepts normal ports', () => {
+    assert.equal(validatePort(4320), null);
+    assert.equal(validatePort(3181), null);
+  });
+
+  it('rejects infra and out-of-range ports', () => {
+    assert.ok(validatePort(22));
+    assert.ok(validatePort(8096));
+    assert.ok(validatePort(9223));
+    assert.ok(validatePort(0));
+    assert.ok(validatePort(70000));
+    assert.ok(validatePort(NaN));
+  });
+});

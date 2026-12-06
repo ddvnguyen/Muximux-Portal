@@ -1,0 +1,37 @@
+{
+  "name": "vscode-services",
+  "displayName": "Services",
+  "description": "Open any localhost port in a VS Code tab: server-browser rendering or a direct code-server proxy frame.",
+  "version": "0.1.0",
+  "publisher": "ddvnguyen",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Other"],
+  "activationEvents": ["onCommand:services.openPort"],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "services.openPort",
+        "title": "Services: Open Port in Tab..."
+      },
+      {
+        "command": "services.openService",
+        "title": "Services: Open Named Service..."
+      }
+    ]
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "test": "node --test out/test/*.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.5.0"
+  }
+}

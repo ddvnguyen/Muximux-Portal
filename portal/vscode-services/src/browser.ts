@@ -1,0 +1,276 @@
+// browser.ts — one pipe-transport chromium, one CDP page target per tab.
+//
+// No TCP port is opened: the browser speaks over --remote-debugging-pipe.
+// Each tab gets its own page target with an independent session; closing
+// the tab closes the target. Screenshots are JPEG frames pulled on demand.
+
+import * as fs from 'fs';
+import { ChildProcess } from 'child_process';
+import {
+  CdpSession,
+  PipeTransport,
+  attachToPageTarget,
+  launchPipeBrowser,
+} from './cdp';
+
+export interface TabHandle {
+  targetId: string;
+  sessionId: string;
+  url(port: number, urlPath: string): string;
+}
+
+export interface BrowserOptions {
+  binary: string;
+  profileDir: string;
+  width: number;
+  height: number;
+}
+
+const DEFAULT_WIDTH = 1366;
+const DEFAULT_HEIGHT = 850;
+
+function candidateBinaries(): string[] {
+  const fromEnv = process.env.SERVICES_CHROMIUM?.split(':').filter(Boolean) ?? [];
+  const playwrightShell =
+    `${process.env.HOME ?? ''}/.cache/ms-playwright/chromium_headless_shell-1255` +
+    `/chrome-headless-shell-linux64/chrome-headless-shell`;
+  const playwrightFull =
+    `${process.env.HOME ?? ''}/.cache/ms-playwright/chromium-1255` +
+    `/chrome-linux64/chrome`;
+  return [
+    ...fromEnv,
+    playwrightShell,
+    playwrightFull,
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
+    '/usr/bin/firefox',
+  ];
+}
+
+export function resolveBinary(explicit?: string): string {
+  const candidates = explicit ? [explicit] : candidateBinaries();
+  for (const c of candidates) {
+    try {
+      fs.accessSync(c, fs.constants.X_OK);
+      return c;
+    } catch {
+      // try next
+    }
+  }
+  throw new Error(
+    'No chromium binary found. Set SERVICES_CHROMIUM to a chrome/chromium path.',
+  );
+}
+
+export class ServerBrowser {
+  private child: ChildProcess | null = null;
+  private transport: PipeTransport | null = null;
+  private session: CdpSession | null = null;
+  private starting: Promise<void> | null = null;
+
+  constructor(private readonly opts: BrowserOptions) {}
+
+  get running(): boolean {
+    return this.child !== null && this.child.exitCode === null;
+  }
+
+  start(): Promise<void> {
+    if (this.starting) {
+      return this.starting;
+    }
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    this.starting = promise;
+    launchPipeBrowser({
+      binary: this.opts.binary,
+      profileDir: this.opts.profileDir,
+      width: this.opts.width || DEFAULT_WIDTH,
+      height: this.opts.height || DEFAULT_HEIGHT,
+    }).then(
+      ({ child, transport }) => {
+        this.child = child;
+        this.transport = transport;
+        this.session = new CdpSession(transport);
+        child.once('exit', () => {
+          this.child = null;
+          this.transport = null;
+          this.session = null;
+          this.starting = null;
+        });
+        resolve();
+      },
+      (err: Error) => {
+        this.starting = null;
+        reject(err);
+      },
+    );
+    return promise;
+  }
+
+  stop(): void {
+    try {
+      this.child?.kill('SIGTERM');
+    } catch {
+      // already gone
+    }
+    this.child = null;
+    this.transport = null;
+    this.session = null;
+    this.starting = null;
+  }
+
+  private requireSession(): CdpSession {
+    if (!this.session) {
+      throw new Error('server browser is not running');
+    }
+    return this.session;
+  }
+
+  async openPage(url: string): Promise<TabHandle> {
+    await this.start();
+    const session = this.requireSession();
+    const created = (await session.send('Target.createTarget', { url })) as {
+      targetId?: unknown;
+    };
+    if (typeof created.targetId !== 'string') {
+      throw new Error('createTarget returned no targetId');
+    }
+    const targetId = created.targetId;
+    const sessionId = await attachToPageTarget(session, targetId);
+    await session.send('Page.enable', {}, sessionId);
+    // Wait for first load (with timeout; page may keep streaming).
+    await this.waitForLoad(sessionId, 15000).catch(() => undefined);
+    return {
+      targetId,
+      sessionId,
+      url: (port: number, urlPath: string) =>
+        `http://127.0.0.1:${port}${urlPath || '/'}`,
+    };
+  }
+
+  private waitForLoad(sessionId: string, timeoutMs: number): Promise<void> {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const session = this.requireSession();
+    const onEvent = (params: unknown) => {
+      void params;
+      cleanup();
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, timeoutMs);
+    const cleanup = () => {
+      clearTimeout(timer);
+      session.events.off('Page.loadEventFired', onEvent);
+    };
+    session.events.on('Page.loadEventFired', onEvent);
+    return promise;
+  }
+
+  async navigate(sessionId: string, url: string): Promise<void> {
+    const session = this.requireSession();
+    await session.send('Page.navigate', { url }, sessionId);
+    await this.waitForLoad(sessionId, 15000).catch(() => undefined);
+  }
+
+  async history(sessionId: string, delta: -1 | 1): Promise<boolean> {
+    const session = this.requireSession();
+    const hist = (await session.send('Page.getNavigationHistory', {}, sessionId)) as {
+      currentIndex?: number;
+      entries?: unknown[];
+    };
+    const index = typeof hist.currentIndex === 'number' ? hist.currentIndex : 0;
+    const entries = Array.isArray(hist.entries) ? hist.entries : [];
+    const next = index + delta;
+    if (next < 0 || next >= entries.length) {
+      return false;
+    }
+    await session.send('Page.navigateToHistoryEntry', { entryId: (entries[next] as { id?: number }).id }, sessionId);
+    await this.waitForLoad(sessionId, 15000).catch(() => undefined);
+    return true;
+  }
+
+  async reload(sessionId: string): Promise<void> {
+    const session = this.requireSession();
+    await session.send('Page.reload', {}, sessionId);
+    await this.waitForLoad(sessionId, 15000).catch(() => undefined);
+  }
+
+  async currentUrl(sessionId: string): Promise<string> {
+    const session = this.requireSession();
+    const res = (await session.send('Runtime.evaluate', {
+      expression: 'location.href',
+      returnByValue: true,
+    }, sessionId)) as { result?: { value?: unknown } };
+    return typeof res.result?.value === 'string' ? res.result.value : '';
+  }
+
+  async captureJpeg(sessionId: string, quality = 60): Promise<string> {
+    const session = this.requireSession();
+    const res = (await session.send(
+      'Page.captureScreenshot',
+      { format: 'jpeg', quality },
+      sessionId,
+    )) as { data?: unknown };
+    if (typeof res.data !== 'string' || !res.data) {
+      throw new Error('captureScreenshot returned no data');
+    }
+    return res.data;
+  }
+
+  async mouse(
+    sessionId: string,
+    type: 'mousePressed' | 'mouseReleased' | 'mouseMoved' | 'mouseWheel',
+    x: number,
+    y: number,
+    button: 'left' | 'right' | 'middle' | 'none' = 'left',
+    clickCount = 1,
+    deltaY = 0,
+  ): Promise<void> {
+    const session = this.requireSession();
+    await session.send(
+      'Input.dispatchMouseEvent',
+      { type, x, y, button, clickCount, ...(type === 'mouseWheel' ? { deltaY, deltaX: 0 } : {}) },
+      sessionId,
+    );
+  }
+
+  async key(
+    sessionId: string,
+    type: 'keyDown' | 'keyUp' | 'rawKeyDown' | 'char',
+    key: string,
+    text?: string,
+  ): Promise<void> {
+    const session = this.requireSession();
+    const params: Record<string, unknown> = {
+      type,
+      key,
+      windowsVirtualKeyCode: key.length === 1 ? key.toUpperCase().charCodeAt(0) : undefined,
+    };
+    if (text !== undefined) {
+      params.text = text;
+    }
+    if (type === 'char' && text === undefined) {
+      params.text = key;
+    }
+    await session.send('Input.dispatchKeyEvent', params, sessionId);
+  }
+
+  async insertText(sessionId: string, text: string): Promise<void> {
+    const session = this.requireSession();
+    await session.send('Input.insertText', { text }, sessionId);
+  }
+
+  async closePage(targetId: string, sessionId: string): Promise<void> {
+    if (!this.session) {
+      return;
+    }
+    try {
+      await this.session.send('Target.closeTarget', { targetId });
+    } catch {
+      // target already gone
+    }
+    void sessionId;
+  }
+}

@@ -1,0 +1,543 @@
+// extension.ts — Services extension: one command opens a port in a tab.
+//
+// Modes:
+//   browser (default): server-side headless chromium renders the page;
+//     the webview shows JPEG frames and forwards mouse/keyboard.
+//   direct: an iframe on code-server's /proxy/<port>/ path (fast, but only
+//     for apps that tolerate the prefix and the public Host).
+//
+// Query routing: the webview keeps its port in the query (?port=). The
+// host listens for the multica:navigate window event (see host convention)
+// and for direct messages, and re-renders an already-open tab when only
+// the query changes instead of revealing a stale page.
+
+import * as vscode from 'vscode';
+import * as os from 'os';
+import * as path from 'path';
+import { ServerBrowser, TabHandle, resolveBinary } from './browser';
+import {
+  ServiceEntry,
+  findService,
+  loadServices,
+  realPortalTools,
+  validatePort,
+} from './services';
+
+interface TabState {
+  panel: vscode.WebviewPanel;
+  port: number;
+  urlPath: string;
+  mode: 'browser' | 'direct';
+  tab: TabHandle | null;
+  frameTimer: NodeJS.Timeout | null;
+  title: string;
+}
+
+let browser: ServerBrowser | null = null;
+const tabs = new Map<string, TabState>();
+
+function browserOptions(): { binary: string; profileDir: string } {
+  const home = os.homedir();
+  return {
+    binary: resolveBinary(),
+    profileDir:
+      process.env.SERVICES_PROFILE_DIR ??
+      path.join(home, '.config', 'vscode-services', 'chromium-profile'),
+  };
+}
+
+function getBrowser(): ServerBrowser {
+  if (!browser) {
+    const opts = browserOptions();
+    browser = new ServerBrowser({
+      binary: opts.binary,
+      profileDir: opts.profileDir,
+      width: 1366,
+      height: 850,
+    });
+  }
+  return browser;
+}
+
+function tabKey(port: number, urlPath: string): string {
+  return `${port}${urlPath || '/'}`;
+}
+
+function frameHtml(
+  port: number,
+  urlPath: string,
+  nonce: string,
+  cspSource: string,
+): string {
+  const frameSrc = `/proxy/${port}${urlPath || '/'}`;
+  return `<!doctype html>
+<html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${cspSource} data:; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; frame-src ${cspSource};">
+<style>html,body{margin:0;height:100%;background:#111}iframe{border:0;width:100%;height:100vh}</style>
+</head><body>
+<iframe src="${frameSrc.replace(/"/g, '&quot;')}"></iframe>
+</body></html>`;
+}
+
+function browserHtml(
+  port: number,
+  urlPath: string,
+  nonce: string,
+  cspSource: string,
+): string {
+  // Nonce + acquireVsCodeApi only: no inline handlers; the script below
+  // uses addEventListener and posts typed messages to the host.
+  return `<!doctype html>
+<html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${cspSource} data:; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; connect-src ${cspSource};">
+<style>
+html,body{margin:0;height:100%;background:#111;color:#eee;font:14px system-ui;overflow:hidden}
+#bar{display:flex;gap:6px;align-items:center;padding:6px;background:#1c1c1c}
+#bar button{background:#333;color:#eee;border:1px solid #555;border-radius:6px;padding:4px 10px;cursor:pointer}
+#bar button:hover{background:#444}
+#addr{flex:1;background:#111;color:#eee;border:1px solid #555;border-radius:6px;padding:4px 8px;font:13px monospace}
+#stage{position:relative;height:calc(100vh - 41px);display:flex;align-items:center;justify-content:center}
+#shot{max-width:100%;max-height:100%;cursor:text;image-rendering:auto}
+#status{position:absolute;bottom:8px;left:8px;background:rgba(0,0,0,.6);padding:2px 8px;border-radius:6px;font-size:12px}
+</style>
+</head><body>
+<div id="bar">
+<button id="back" title="Back">←</button>
+<button id="fwd" title="Forward">→</button>
+<button id="reload" title="Reload">⟳</button>
+<input id="addr" value="http://127.0.0.1:${port}${(urlPath || '/').replace(/"/g, '&quot;')}" spellcheck="false">
+<button id="go">Go</button>
+<button id="mode" title="Switch to direct frame">direct</button>
+</div>
+<div id="stage"><img id="shot" alt="page"><div id="status">connecting…</div></div>
+<script nonce="${nonce}">
+const vs = acquireVsCodeApi();
+const shot = document.getElementById('shot');
+const status = document.getElementById('status');
+const addr = document.getElementById('addr');
+let scale = 1, imgW = 0, imgH = 0;
+function toPage(e){ const r = shot.getBoundingClientRect(); return { x: Math.round((e.clientX - r.left) * scale), y: Math.round((e.clientY - r.top) * scale) }; }
+window.addEventListener('message', (ev) => {
+  const m = ev.data;
+  if (m && m.type === 'frame' && typeof m.png === 'string') {
+    shot.src = 'data:image/jpeg;base64,' + m.png;
+    if (typeof m.width === 'number' && m.width > 0) { imgW = m.width; imgH = m.height; scale = imgW / shot.clientWidth; }
+    status.textContent = m.url || '';
+    try { addr.value = m.url || addr.value; } catch (e) {}
+  } else if (m && m.type === 'status') { status.textContent = String(m.text || ''); }
+});
+shot.addEventListener('load', () => { if (shot.naturalWidth) { scale = shot.naturalWidth / shot.clientWidth; } });
+shot.addEventListener('click', (e) => { const p = toPage(e); vs.postMessage({ type: 'click', x: p.x, y: p.y }); shot.focus(); });
+shot.addEventListener('mousemove', (e) => { if (e.buttons) { const p = toPage(e); vs.postMessage({ type: 'move', x: p.x, y: p.y }); } });
+shot.addEventListener('wheel', (e) => { e.preventDefault(); const p = toPage(e); vs.postMessage({ type: 'wheel', x: p.x, y: p.y, deltaY: e.deltaY }); }, { passive: false });
+document.addEventListener('keydown', (e) => {
+  if (e.target === addr) { if (e.key === 'Enter') { vs.postMessage({ type: 'go', url: addr.value }); } return; }
+  e.preventDefault(); vs.postMessage({ type: 'key', key: e.key });
+});
+document.getElementById('back').addEventListener('click', () => vs.postMessage({ type: 'back' }));
+document.getElementById('fwd').addEventListener('click', () => vs.postMessage({ type: 'fwd' }));
+document.getElementById('reload').addEventListener('click', () => vs.postMessage({ type: 'reload' }));
+document.getElementById('go').addEventListener('click', () => vs.postMessage({ type: 'go', url: addr.value }));
+document.getElementById('mode').addEventListener('click', () => vs.postMessage({ type: 'toDirect' }));
+window.addEventListener('multica:navigate', (ev) => {
+  const detail = ev.detail;
+  let next = '';
+  if (typeof detail === 'string') { next = detail; } else if (detail && typeof detail.path === 'string') { next = detail.path; }
+  if (next) { vs.postMessage({ type: 'go', url: next }); }
+});
+vs.postMessage({ type: 'ready' });
+</script>
+</body></html>`;
+}
+
+async function pushFrame(state: TabState): Promise<void> {
+  if (!state.tab) {
+    return;
+  }
+  const b = getBrowser();
+  try {
+    const png = await b.captureJpeg(state.tab.sessionId);
+    const url = await b.currentUrl(state.tab.sessionId).catch(() => '');
+    state.panel.webview.postMessage({ type: 'frame', png, url });
+  } catch (err) {
+    state.panel.webview.postMessage({
+      type: 'status',
+      text: `capture failed: ${err instanceof Error ? err.message : err}`,
+    });
+  }
+}
+
+function scheduleFrames(state: TabState): void {
+  if (state.frameTimer) {
+    clearInterval(state.frameTimer);
+  }
+  // 2 fps live updates: cheap enough over the editor connection, live
+  // enough to prove typing and page updates in slice 1.
+  state.frameTimer = setInterval(() => {
+    void pushFrame(state);
+  }, 500);
+}
+
+async function openTab(
+  context: vscode.ExtensionContext,
+  port: number,
+  urlPath: string,
+  mode: 'browser' | 'direct',
+  title: string,
+): Promise<void> {
+  const bad = validatePort(port);
+  if (bad) {
+    void vscode.window.showErrorMessage(bad);
+    return;
+  }
+  if (!urlPath.startsWith('/')) {
+    urlPath = '/' + urlPath;
+  }
+  const key = tabKey(port, urlPath);
+  const existing = tabs.get(key);
+  // Tab-per-page hosts MUST forward query changes to an already-open
+  // webview (same port+path, new query or mode): re-render, don't reveal.
+  if (existing) {
+    if (existing.mode !== mode) {
+      await switchMode(existing, mode, context);
+    } else if (mode === 'browser' && existing.tab) {
+      await getBrowser()
+        .navigate(
+          existing.tab.sessionId,
+          `http://127.0.0.1:${port}${urlPath}`,
+        )
+        .then(() => pushFrame(existing))
+        .catch((err: Error) =>
+          existing.panel.webview.postMessage({
+            type: 'status',
+            text: `navigate failed: ${err.message}`,
+          }),
+        );
+    }
+    existing.panel.reveal(vscode.ViewColumn.Active);
+    return;
+  }
+
+  const panel = vscode.window.createWebviewPanel(
+    'servicesTab',
+    title,
+    vscode.ViewColumn.Active,
+    { enableScripts: true, retainContextWhenHidden: true },
+  );
+  const state: TabState = {
+    panel,
+    port,
+    urlPath,
+    mode,
+    tab: null,
+    frameTimer: null,
+    title,
+  };
+  tabs.set(key, state);
+
+  const nonce = Buffer.from(String(Date.now())).toString('base64');
+  const csp = panel.webview.cspSource;
+  if (mode === 'direct') {
+    panel.webview.html = frameHtml(port, urlPath, nonce, csp);
+  } else {
+    panel.webview.html = browserHtml(port, urlPath, nonce, csp);
+    try {
+      state.tab = await getBrowser().openPage(
+        `http://127.0.0.1:${port}${urlPath}`,
+      );
+    } catch (err) {
+      panel.webview.postMessage({
+        type: 'status',
+        text: `browser failed: ${err instanceof Error ? err.message : err}`,
+      });
+    }
+    if (state.tab) {
+      scheduleFrames(state);
+      await pushFrame(state);
+    }
+  }
+
+  panel.webview.onDidReceiveMessage(
+    (msg: unknown) => {
+      void handleWebviewMessage(state, msg, context);
+    },
+    undefined,
+    context.subscriptions,
+  );
+  panel.onDidDispose(
+    () => {
+      if (state.frameTimer) {
+        clearInterval(state.frameTimer);
+      }
+      const t = state.tab;
+      state.tab = null;
+      tabs.delete(key);
+      // Capture target id first: the panel/webview is disposed here and
+      // reading panel.webview inside onDidDispose throws.
+      if (t) {
+        void getBrowser().closePage(t.targetId, t.sessionId);
+      }
+    },
+    undefined,
+    context.subscriptions,
+  );
+}
+
+async function switchMode(
+  state: TabState,
+  mode: 'browser' | 'direct',
+  _context: vscode.ExtensionContext,
+): Promise<void> {
+  state.mode = mode;
+  const nonce = Buffer.from(String(Date.now())).toString('base64');
+  const csp = state.panel.webview.cspSource;
+  if (mode === 'direct') {
+    if (state.frameTimer) {
+      clearInterval(state.frameTimer);
+      state.frameTimer = null;
+    }
+    const t = state.tab;
+    state.tab = null;
+    if (t) {
+      await getBrowser().closePage(t.targetId, t.sessionId);
+    }
+    state.panel.webview.html = frameHtml(state.port, state.urlPath, nonce, csp);
+  } else {
+    state.panel.webview.html = browserHtml(
+      state.port,
+      state.urlPath,
+      nonce,
+      csp,
+    );
+    state.tab = await getBrowser().openPage(
+      `http://127.0.0.1:${state.port}${state.urlPath}`,
+    );
+    scheduleFrames(state);
+    await pushFrame(state);
+  }
+}
+
+interface WebviewIn {
+  type: string;
+  x?: unknown;
+  y?: unknown;
+  deltaY?: unknown;
+  key?: unknown;
+  url?: unknown;
+}
+
+/** Webview posts {type, ...}; fields stay unknown until each case narrows. */
+function asWebviewMsg(msg: unknown): WebviewIn | null {
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+    return null;
+  }
+  if (!('type' in msg) || typeof msg.type !== 'string') {
+    return null;
+  }
+  return msg as WebviewIn;
+}
+
+async function handleWebviewMessage(
+  state: TabState,
+  msg: unknown,
+  context: vscode.ExtensionContext,
+): Promise<void> {
+  const inMsg = asWebviewMsg(msg);
+  if (!inMsg) {
+    return;
+  }
+  const kind: string = inMsg.type;
+  const b = getBrowser();
+  const tab = state.tab;
+  switch (kind) {
+    case 'ready':
+      await pushFrame(state);
+      break;
+    case 'click':
+      if (tab && typeof inMsg.x === 'number' && typeof inMsg.y === 'number') {
+        await b.mouse(tab.sessionId, 'mouseMoved', inMsg.x, inMsg.y);
+        await b.mouse(tab.sessionId, 'mousePressed', inMsg.x, inMsg.y);
+        await b.mouse(tab.sessionId, 'mouseReleased', inMsg.x, inMsg.y);
+        await pushFrame(state);
+      }
+      break;
+    case 'move':
+      if (tab && typeof inMsg.x === 'number' && typeof inMsg.y === 'number') {
+        await b.mouse(tab.sessionId, 'mouseMoved', inMsg.x, inMsg.y);
+      }
+      break;
+    case 'wheel':
+      if (tab && typeof inMsg.x === 'number' && typeof inMsg.y === 'number') {
+        const deltaY = typeof inMsg.deltaY === 'number' ? inMsg.deltaY : 0;
+        await b.mouse(tab.sessionId, 'mouseWheel', inMsg.x, inMsg.y, 'none', 1, deltaY);
+        await pushFrame(state);
+      }
+      break;
+    case 'key':
+      if (tab && typeof inMsg.key === 'string') {
+        const key = inMsg.key;
+        if (key.length === 1) {
+          await b.insertText(tab.sessionId, key);
+        } else if (key === 'Enter') {
+          await b.key(tab.sessionId, 'rawKeyDown', 'Enter', '\r');
+        } else if (key === 'Backspace') {
+          await b.key(tab.sessionId, 'rawKeyDown', 'Backspace');
+        } else if (key === 'Tab') {
+          await b.key(tab.sessionId, 'rawKeyDown', 'Tab', '\t');
+        } else if (key.startsWith('Arrow')) {
+          await b.key(tab.sessionId, 'rawKeyDown', key);
+        } else if (key === 'Escape') {
+          await b.key(tab.sessionId, 'rawKeyDown', 'Escape');
+        }
+        await pushFrame(state);
+      }
+      break;
+    case 'go': {
+      if (typeof inMsg.url !== 'string') {
+        break;
+      }
+      let next = inMsg.url.trim();
+      if (/^\d+$/.test(next)) {
+        next = `http://127.0.0.1:${next}/`;
+      } else if (next.startsWith('/')) {
+        next = `http://127.0.0.1:${state.port}${next}`;
+      } else if (!/^https?:\/\//.test(next)) {
+        next = `http://127.0.0.1:${state.port}/${next}`;
+      }
+      // Only localhost targets: the server browser must never be steered
+      // at an arbitrary remote host.
+      let parsed: URL;
+      try {
+        parsed = new URL(next);
+      } catch {
+        break;
+      }
+      if (
+        parsed.hostname !== '127.0.0.1' &&
+        parsed.hostname !== 'localhost' &&
+        parsed.hostname !== '10.88.0.1'
+      ) {
+        state.panel.webview.postMessage({
+          type: 'status',
+          text: `refused non-local target ${parsed.hostname}`,
+        });
+        break;
+      }
+      if (tab) {
+        await b.navigate(tab.sessionId, next).catch((err: Error) =>
+          state.panel.webview.postMessage({
+            type: 'status',
+            text: `navigate failed: ${err.message}`,
+          }),
+        );
+        await pushFrame(state);
+      }
+      break;
+    }
+    case 'back':
+      if (tab) {
+        await b.history(tab.sessionId, -1);
+        await pushFrame(state);
+      }
+      break;
+    case 'fwd':
+      if (tab) {
+        await b.history(tab.sessionId, 1);
+        await pushFrame(state);
+      }
+      break;
+    case 'reload':
+      if (tab) {
+        await b.reload(tab.sessionId);
+        await pushFrame(state);
+      }
+      break;
+    case 'toDirect':
+      await switchMode(state, 'direct', context);
+      break;
+    default:
+      break;
+  }
+}
+
+export function activate(context: vscode.ExtensionContext): void {
+  context.subscriptions.push(
+    vscode.commands.registerCommand('services.openPort', async () => {
+      const raw = await vscode.window.showInputBox({
+        prompt: 'Port to open on ddv-server localhost (1-65535)',
+        placeHolder: '4320',
+        validateInput: (v: string) => {
+          const n = Number(v.trim());
+          const bad = validatePort(n);
+          return bad ?? undefined;
+        },
+      });
+      if (!raw) {
+        return;
+      }
+      const port = Number(raw.trim());
+      const modePick = await vscode.window.showQuickPick(
+        [
+          { label: 'Server browser', detail: 'Works for every app', picked: true },
+          { label: 'Direct frame', detail: 'Fast /proxy/<port>/ frame' },
+        ],
+        { placeHolder: 'Tab mode' },
+      );
+      if (!modePick) {
+        return;
+      }
+      await openTab(
+        context,
+        port,
+        '/',
+        modePick.label === 'Direct frame' ? 'direct' : 'browser',
+        `:${port}`,
+      );
+    }),
+    vscode.commands.registerCommand('services.openService', async () => {
+      const services = loadServices();
+      if (services.length === 0) {
+        void vscode.window.showWarningMessage(
+          'No named services (services.tsv is empty or missing).',
+        );
+        return;
+      }
+      const pick = await vscode.window.showQuickPick(
+        services.map((s: ServiceEntry) => ({
+          label: `${s.name}  :${s.port}`,
+          description: s.group,
+          detail: s.title || s.description,
+          service: s,
+        })),
+        { placeHolder: 'Open named service' },
+      );
+      if (!pick) {
+        return;
+      }
+      const svc: ServiceEntry = (
+        pick as { service: ServiceEntry }
+      ).service;
+      await openTab(
+        context,
+        svc.port,
+        svc.servicePath,
+        svc.mode,
+        svc.title || svc.name,
+      );
+    }),
+  );
+}
+
+export function deactivate(): void {
+  for (const [, state] of tabs) {
+    if (state.frameTimer) {
+      clearInterval(state.frameTimer);
+    }
+  }
+  tabs.clear();
+  browser?.stop();
+  browser = null;
+}
+
+// Re-exported for tests (extension host not needed).
+export { findService, loadServices, realPortalTools, validatePort };
