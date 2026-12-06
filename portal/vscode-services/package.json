@@ -1,0 +1,22 @@
+{
+  "name": "vscode-services",
+  "displayName": "Services",
+  "description": "Open any ddv-server port in a VS Code tab: server-browser mode (headless Chromium snapshot with live input) or a direct /proxy/<port>/ frame. M-750 slice 1.",
+  "version": "0.1.0",
+  "publisher": "ddvnguyen",
+  "license": "MIT",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Other"],
+  "activationEvents": ["onCommand:services.openPort", "onCommand:services.openService"],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      { "command": "services.openPort", "title": "Services: Open Port in Tab" },
+      { "command": "services.openService", "title": "Services: Open Service in Tab" }
+    ]
+  },
+  "scripts": {
+    "compile": "node build.mjs",
+    "test": "node --test test/"
+  }
+}
