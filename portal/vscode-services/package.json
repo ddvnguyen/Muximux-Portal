@@ -8,8 +8,13 @@
   "engines": {
     "vscode": "^1.85.0"
   },
-  "categories": ["Other"],
-  "activationEvents": ["onCommand:services.openPort", "onView:services.sidebar"],
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onCommand:services.openPort",
+    "onView:services.sidebar"
+  ],
   "main": "./out/extension.js",
   "contributes": {
     "commands": [
@@ -24,6 +29,14 @@
       {
         "command": "services.openAccess",
         "title": "Services: Open Access Address..."
+      },
+      {
+        "command": "services.registerService",
+        "title": "Services: Register Service..."
+      },
+      {
+        "command": "services.removeService",
+        "title": "Services: Remove Service..."
       }
     ],
     "viewsContainers": {
@@ -41,6 +54,20 @@
           "id": "services.sidebar",
           "name": "Services",
           "type": "tree"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "services.registerService",
+          "when": "view == services.sidebar",
+          "group": "navigation@1"
+        },
+        {
+          "command": "services.removeService",
+          "when": "view == services.sidebar",
+          "group": "navigation@2"
         }
       ]
     }

@@ -576,6 +576,43 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!node) { return; }
       await openTab(context, node.port, node.urlPath, node.mode, node.label);
     }),
+    vscode.commands.registerCommand('services.registerService', async () => {
+      const name = await vscode.window.showInputBox({ prompt: 'Service name', ignoreFocusOut: true });
+      if (!name) { return; }
+      const portRaw = await vscode.window.showInputBox({ prompt: 'Port (1-65535)', ignoreFocusOut: true, validateInput: (v) => validatePort(Number(v.trim())) ?? undefined });
+      if (!portRaw) { return; }
+      const port = Number(portRaw.trim());
+      const group = await vscode.window.showInputBox({ prompt: 'Group (optional)', ignoreFocusOut: true }) ?? '';
+      const title = await vscode.window.showInputBox({ prompt: 'Title (optional)', ignoreFocusOut: true }) ?? '';
+      const description = await vscode.window.showInputBox({ prompt: 'Description (optional)', ignoreFocusOut: true }) ?? '';
+      const svcPath = await vscode.window.showInputBox({ prompt: 'Path (default /)', value: '/', ignoreFocusOut: true }) ?? '/';
+      try {
+        realPortalTools().add(name.trim(), port, { group: group.trim(), title: title.trim(), description: description.trim(), path: svcPath.trim() || '/' });
+        treeProvider.refresh();
+        void vscode.window.showInformationMessage(`Registered service ${name.trim()} on :${port}.`);
+      } catch (err) {
+        void vscode.window.showErrorMessage(`Register failed: ${err instanceof Error ? err.message : err}`);
+      }
+    }),
+    vscode.commands.registerCommand('services.removeService', async () => {
+      const services = loadServices();
+      if (services.length === 0) { void vscode.window.showWarningMessage('No named services.'); return; }
+      const pick = await vscode.window.showQuickPick(
+        services.map((s) => ({ label: `${s.name}  :${s.port}`, description: s.group, service: s })),
+        { placeHolder: 'Remove service' },
+      );
+      if (!pick) { return; }
+      const svc = (pick as { service: ServiceEntry }).service;
+      const confirm = await vscode.window.showWarningMessage(`Remove ${svc.name}?`, { modal: true }, 'Remove');
+      if (confirm !== 'Remove') { return; }
+      try {
+        realPortalTools().remove(svc.name);
+        treeProvider.refresh();
+        void vscode.window.showInformationMessage(`Removed ${svc.name}.`);
+      } catch (err) {
+        void vscode.window.showErrorMessage(`Remove failed: ${err instanceof Error ? err.message : err}`);
+      }
+    }),
     vscode.commands.registerCommand('services.openAccess', async () => {
       const pick = await vscode.window.showQuickPick(
         [
