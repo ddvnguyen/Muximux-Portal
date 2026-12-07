@@ -12,17 +12,20 @@
 // the query changes instead of revealing a stale page.
 
 import * as vscode from 'vscode';
+import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { ServerBrowser, TabHandle, resolveBinary } from './browser';
 import {
   ServiceEntry,
   SavedTab,
+  downloadsDir,
   findService,
   fullPath,
   loadServices,
   readSavedTabs,
   realPortalTools,
+  sanitizeDownloadName,
   splitPathQuery,
   tabKey,
   validatePort,
@@ -58,6 +61,7 @@ function persistTabs(): void {
 
 let browser: ServerBrowser | null = null;
 const tabs = new Map<string, TabState>();
+let extContext: vscode.ExtensionContext | null = null;
 
 function browserOptions(): { binary: string; profileDir: string } {
   const home = os.homedir();
@@ -72,14 +76,120 @@ function browserOptions(): { binary: string; profileDir: string } {
 function getBrowser(): ServerBrowser {
   if (!browser) {
     const opts = browserOptions();
-    browser = new ServerBrowser({
-      binary: opts.binary,
-      profileDir: opts.profileDir,
-      width: 1366,
-      height: 850,
-    });
+    const dir = downloadsDir();
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+    } catch {
+      // best effort: Browser.setDownloadBehavior falls back silently
+    }
+    process.env.SERVICES_DOWNLOADS_DIR = dir;
+    browser = new ServerBrowser(
+      {
+        binary: opts.binary,
+        profileDir: opts.profileDir,
+        width: 1366,
+        height: 850,
+      },
+      async ({ targetId }) => openPopupTab(targetId),
+    );
+    void browser.watchPopups().catch(() => undefined);
   }
   return browser;
+}
+
+/** Open a window.open popup target as a new Services tab. Returns the CDP session id or null. */
+const seenPopups = new Set<string>();
+async function openPopupTab(targetId: string): Promise<string | null> {
+  if (!browser || seenPopups.has(targetId)) {
+    return null;
+  }
+  seenPopups.add(targetId);
+  // The targetCreated URL is usually still empty (about:blank); attach
+  // first and read the committed URL from the page itself.
+  let attached;
+  try {
+    attached = await browser.attachPopup(targetId);
+  } catch {
+    return null;
+  }
+  let raw = '';
+  try {
+    raw = await browser.currentUrl(attached.sessionId);
+  } catch {
+    raw = '';
+  }
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    parsed = null;
+  }
+  const host = parsed?.hostname ?? '';
+  const isLocal =
+    parsed !== null &&
+    parsed.protocol !== 'about:' &&
+    (host === '127.0.0.1' || host === 'localhost' || host === '10.88.0.1');
+  const localPort = parsed && isLocal && /^\d+$/.test(parsed.port) ? Number(parsed.port) : 0;
+  if (!isLocal || !localPort || validatePort(localPort)) {
+    // Non-local or unusable popup: close the stray target so it does not
+    // linger headless; the opener tab already shows its own page.
+    await browser.closePage(attached.targetId, attached.sessionId).catch(() => undefined);
+    return null;
+  }
+  const port = localPort;
+  const { urlPath, urlQuery } = splitPathQuery(`${parsed?.pathname ?? '/'}${parsed?.search ?? ''}`);
+  const panel = vscode.window.createWebviewPanel(
+    'servicesTab',
+    `:${port} popup`,
+    vscode.ViewColumn.Active,
+    { enableScripts: true, retainContextWhenHidden: true },
+  );
+  const nonce = Buffer.from(String(Date.now())).toString('base64');
+  panel.webview.html = browserHtml(port, urlPath, nonce, panel.webview.cspSource);
+  const key = tabKey(port, urlPath);
+  const state: TabState = {
+    panel,
+    port,
+    urlPath,
+    urlQuery,
+    mode: 'browser',
+    tab: null,
+    frameTimer: null,
+    title: `:${port} popup`,
+  };
+  tabs.set(key, state);
+  const subs = extContext?.subscriptions;
+  panel.webview.onDidReceiveMessage(
+    (msg: unknown) => {
+      if (extContext) {
+        void handleWebviewMessage(state, msg, extContext);
+      }
+    },
+    undefined,
+    subs,
+  );
+  panel.onDidDispose(
+    () => {
+      if (state.frameTimer) {
+        clearInterval(state.frameTimer);
+      }
+      const t = state.tab;
+      state.tab = null;
+      tabs.delete(key);
+      persistTabs();
+      if (t && browser) {
+        void browser.closePage(t.targetId, t.sessionId);
+      }
+    },
+    undefined,
+    subs,
+  );
+  state.tab = attached;
+  ensureWatchers();
+  scheduleFrames(state);
+  await pushFrame(state);
+  persistTabs();
+  return attached.sessionId;
 }
 
 function frameHtml(
@@ -287,6 +397,7 @@ async function openTab(
       });
     }
     if (state.tab) {
+      ensureWatchers();
       scheduleFrames(state);
       await pushFrame(state);
     }
@@ -345,6 +456,7 @@ async function switchMode(
     state.tab = await getBrowser().openPage(
       `http://127.0.0.1:${state.port}${fullPath(state.urlPath, state.urlQuery)}`,
     );
+    ensureWatchers();
     scheduleFrames(state);
     await pushFrame(state);
   }
@@ -358,14 +470,12 @@ interface WebviewIn {
   key?: unknown;
   ctrl?: unknown;
   meta?: unknown;
-  shift?: unknown;
   url?: unknown;
   text?: unknown;
   width?: unknown;
   height?: unknown;
 }
 
-/** Webview posts {type, ...}; fields stay unknown until each case narrows. */
 function asWebviewMsg(msg: unknown): WebviewIn | null {
   if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
     return null;
@@ -374,6 +484,110 @@ function asWebviewMsg(msg: unknown): WebviewIn | null {
     return null;
   }
   return msg as WebviewIn;
+}
+
+let watchersInstalled = false;
+const downloadNames = new Map<string, string>();
+
+function tabBySession(sessionId: string | undefined): TabState | undefined {
+  if (!sessionId) {
+    return undefined;
+  }
+  for (const s of tabs.values()) {
+    if (s.tab?.sessionId === sessionId) {
+      return s;
+    }
+  }
+  return undefined;
+}
+
+function noteStatus(state: TabState, text: string): void {
+  state.panel.webview.postMessage({ type: 'status', text });
+}
+
+/** Global CDP watchers: file-chooser dialogs (upload) and download progress. */
+function ensureWatchers(): void {
+  if (watchersInstalled) {
+    return;
+  }
+  watchersInstalled = true;
+  const b = getBrowser();
+  // Upload: the page clicked a <input type=file>; show the host open
+  // dialog and answer with the picked host paths.
+  b.onBrowserEvent(
+    'Page.fileChooserOpened',
+    (params: unknown, sessionId?: string) => {
+      const state = tabBySession(sessionId);
+      if (!state?.tab) {
+        return;
+      }
+      const tab = state.tab;
+      const p = params as { backendNodeId?: unknown; mode?: unknown };
+      const nodeId =
+        typeof p.backendNodeId === 'number' ? p.backendNodeId : undefined;
+      const many = p.mode === 'selectMultiple';
+      void (async () => {
+        const picked = await vscode.window.showOpenDialog({
+          canSelectMany: many,
+        });
+        if (!picked || picked.length === 0) {
+          return;
+        }
+        await b
+          .handleFileChooser(
+            tab.sessionId,
+            picked.map((u) => u.fsPath),
+            nodeId,
+          )
+          .catch((err: Error) => noteStatus(state, `upload failed: ${err.message}`));
+      })();
+    },
+  );
+  // Download: begin/progress events carry no sessionId; the URL port picks
+  // the owning tab, falling back to every open browser tab.
+  const ownersOf = (url: string): TabState[] => {
+    let port = 0;
+    try {
+      const u = new URL(url);
+      port = /^\d+$/.test(u.port) ? Number(u.port) : 0;
+    } catch {
+      port = 0;
+    }
+    const all = [...tabs.values()].filter((s) => s.tab);
+    const mine = port ? all.filter((s) => s.port === port) : [];
+    return mine.length > 0 ? mine : all;
+  };
+  b.onBrowserEvent('Browser.downloadWillBegin', (params: unknown) => {
+    const p = params as { guid?: unknown; url?: unknown; suggestedFilename?: unknown };
+    const guid = typeof p.guid === 'string' ? p.guid : '';
+    const raw =
+      typeof p.suggestedFilename === 'string' && p.suggestedFilename
+        ? p.suggestedFilename
+        : 'download';
+    const name = sanitizeDownloadName(raw);
+    if (guid) {
+      downloadNames.set(guid, name);
+    }
+    const url = typeof p.url === 'string' ? p.url : '';
+    for (const s of ownersOf(url)) {
+      noteStatus(s, `downloading ${name}…`);
+    }
+  });
+  b.onBrowserEvent('Browser.downloadProgress', (params: unknown) => {
+    const p = params as { guid?: unknown; state?: unknown };
+    if (p.state !== 'completed') {
+      return;
+    }
+    const guid = typeof p.guid === 'string' ? p.guid : '';
+    const name = (guid && downloadNames.get(guid)) || 'download';
+    if (guid) {
+      downloadNames.delete(guid);
+    }
+    const dir = downloadsDir();
+    for (const s of [...tabs.values()].filter((t) => t.tab)) {
+      noteStatus(s, `saved ${name} to ${dir}`);
+    }
+  });
 }
 
 async function handleWebviewMessage(
@@ -572,8 +786,7 @@ class ServicesTreeProvider implements vscode.TreeDataProvider<ServiceNode> {
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
-  // Activity bar side bar + status bar indicator (owner review: make the
-  // extension visible in the activity bar and show an access indicator).
+  extContext = context;
   const treeProvider = new ServicesTreeProvider();
   const treeView = vscode.window.createTreeView('services.sidebar', {
     treeDataProvider: treeProvider,

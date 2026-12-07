@@ -7,11 +7,13 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
+  downloadsDir,
   fullPath,
   loadServices,
   parseRow,
   readSavedTabs,
   readUserState,
+  sanitizeDownloadName,
   splitPathQuery,
   tabKey,
   validatePort,
@@ -129,5 +131,22 @@ describe('path query', () => {
     assert.equal(fullPath('/a'), '/a');
     assert.equal(tabKey(4320, '/a'), '4320/a');
     assert.equal(tabKey(4320, '/a', '?b=1'), '4320/a?b=1');
+  });
+});
+
+describe('downloads', () => {
+  it('joins the config base', () => {
+    assert.equal(
+      downloadsDir('/tmp/xdg'),
+      path.join('/tmp/xdg', 'vscode-services', 'downloads'),
+    );
+  });
+
+  it('sanitizes file names', () => {
+    assert.equal(sanitizeDownloadName('/a/b/report.pdf'), 'report.pdf');
+    assert.equal(sanitizeDownloadName('..\\..\\evil.exe'), 'evil.exe');
+    assert.equal(sanitizeDownloadName('...'), 'download');
+    assert.equal(sanitizeDownloadName(''), 'download');
+    assert.equal(sanitizeDownloadName('b?c:d*.txt'), 'b_c_d_.txt');
   });
 });

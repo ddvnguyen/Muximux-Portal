@@ -69,11 +69,14 @@ export class ServerBrowser {
   private session: CdpSession | null = null;
   private starting: Promise<void> | null = null;
 
-  constructor(private readonly opts: BrowserOptions) {}
-
-  get running(): boolean {
-    return this.child !== null && this.child.exitCode === null;
-  }
+  constructor(
+    private readonly opts: BrowserOptions,
+    private readonly popupHandler?: (info: {
+      targetId: string;
+      openerId?: string;
+      url: string;
+    }) => Promise<string | null>,
+  ) {}
 
   start(): Promise<void> {
     if (this.starting) {
@@ -126,6 +129,28 @@ export class ServerBrowser {
     return this.session;
   }
 
+  /** Subscribe to new targets (popups/window.open) before opening a page. */
+  async watchPopups(): Promise<void> {
+    await this.start();
+    const session = this.requireSession();
+    await session.send('Target.setDiscoverTargets', { discover: true }).catch(() => undefined);
+    session.events.on('Target.targetCreated', (params: unknown) => {
+      const info = params as {
+        targetInfo?: { targetId?: unknown; openerId?: unknown; url?: unknown; type?: unknown };
+      };
+      const ti = info.targetInfo;
+      if (!ti || ti.type !== 'page' || typeof ti.targetId !== 'string') {
+        return;
+      }
+      const url = typeof ti.url === 'string' ? ti.url : '';
+      void this.popupHandler?.({
+        targetId: ti.targetId,
+        openerId: typeof ti.openerId === 'string' ? ti.openerId : undefined,
+        url,
+      });
+    });
+  }
+
   async openPage(url: string): Promise<TabHandle> {
     await this.start();
     const session = this.requireSession();
@@ -136,6 +161,14 @@ export class ServerBrowser {
       waitForDebuggerOnStart: false,
       flatten: true,
     }).catch(() => undefined);
+    // Slice 3 downloads/uploads: files save to the downloads dir without
+    // prompting; file choosers are answered by intercepting the dialog and
+    // forwarding paths from the host UI.
+    await session.send('Browser.setDownloadBehavior', {
+      behavior: 'allow',
+      downloadPath: process.env.SERVICES_DOWNLOADS_DIR,
+      eventsEnabled: true,
+    }).catch(() => undefined);
     const created = (await session.send('Target.createTarget', { url })) as {
       targetId?: unknown;
     };
@@ -145,7 +178,36 @@ export class ServerBrowser {
     const targetId = created.targetId;
     const sessionId = await attachToPageTarget(session, targetId);
     await session.send('Page.enable', {}, sessionId);
+    // File chooser dialogs route to the host open dialog (see
+    // Page.fileChooserOpened subscription in extension.ts).
+    await session
+      .send('Page.setInterceptFileChooserDialog', { enabled: true }, sessionId)
+      .catch(() => undefined);
     // Wait for first load (with timeout; page may keep streaming).
+    await this.waitForLoad(sessionId, 15000).catch(() => undefined);
+    return {
+      targetId,
+      sessionId,
+      url: (port: number, urlPath: string) =>
+        `http://127.0.0.1:${port}${urlPath || '/'}`,
+    };
+  }
+
+  /** Attach to an already-created popup target (window.open). */
+  async attachPopup(targetId: string): Promise<TabHandle> {
+    const session = this.requireSession();
+    await session.send('Target.setAutoAttach', {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    }).catch(() => undefined);
+    const sessionId = await attachToPageTarget(session, targetId);
+    await session.send('Page.enable', {}, sessionId);
+    // File chooser dialogs route to the host open dialog (see
+    // Page.fileChooserOpened subscription in extension.ts).
+    await session
+      .send('Page.setInterceptFileChooserDialog', { enabled: true }, sessionId)
+      .catch(() => undefined);
     await this.waitForLoad(sessionId, 15000).catch(() => undefined);
     return {
       targetId,
@@ -281,6 +343,40 @@ export class ServerBrowser {
   async insertText(sessionId: string, text: string): Promise<void> {
     const session = this.requireSession();
     await session.send('Input.insertText', { text }, sessionId);
+  }
+
+  async handleFileChooser(
+    sessionId: string,
+    files: string[],
+    backendNodeId?: number,
+    nodeId?: number,
+  ): Promise<void> {
+    const session = this.requireSession();
+    const params: Record<string, unknown> = { files };
+    if (typeof backendNodeId === 'number') {
+      params.backendNodeId = backendNodeId;
+    } else if (typeof nodeId === 'number') {
+      params.nodeId = nodeId;
+    }
+    await session.send('DOM.setFileInputFiles', params, sessionId);
+  }
+
+  async closeTargetById(targetId: string): Promise<void> {
+    if (!this.session) {
+      return;
+    }
+    try {
+      await this.session.send('Target.closeTarget', { targetId });
+    } catch {
+      // target already gone
+    }
+  }
+
+  onBrowserEvent(
+    method: string,
+    listener: (params: unknown, sessionId?: string) => void,
+  ): void {
+    this.requireSession().events.on(method, listener);
   }
 
   async closePage(targetId: string, sessionId: string): Promise<void> {

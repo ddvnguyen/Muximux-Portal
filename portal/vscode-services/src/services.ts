@@ -238,3 +238,20 @@ export function realPortalTools(dir?: string): PortalTools {
     remove: (name: string) => run('./portal-rm', [name]),
   };
 }
+
+/** Directory where page downloads land (set as the browser download path). */
+export function downloadsDir(configBase?: string): string {
+  const base =
+    configBase ?? process.env.XDG_CONFIG_HOME ?? path.join(os.homedir(), '.config');
+  return path.join(base, 'vscode-services', 'downloads');
+}
+
+/** Strip directories and unsafe characters from a download file name. */
+export function sanitizeDownloadName(name: string): string {
+  const base = path.basename(name.replace(/\\/g, '/'));
+  const clean = base
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/^\.+/, '')
+    .slice(0, 128);
+  return clean || 'download';
+}
