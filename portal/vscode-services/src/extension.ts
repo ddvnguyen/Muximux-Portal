@@ -17,13 +17,16 @@ import * as path from 'path';
 import { ServerBrowser, TabHandle, resolveBinary } from './browser';
 import {
   ServiceEntry,
+  SavedTab,
   findService,
   fullPath,
   loadServices,
+  readSavedTabs,
   realPortalTools,
   splitPathQuery,
   tabKey,
   validatePort,
+  writeSavedTabs,
 } from './services';
 
 
@@ -36,6 +39,21 @@ interface TabState {
   tab: TabHandle | null;
   frameTimer: NodeJS.Timeout | null;
   title: string;
+}
+
+function persistTabs(): void {
+  const saved: SavedTab[] = [...tabs.values()].map((s) => ({
+    port: s.port,
+    urlPath: s.urlPath,
+    urlQuery: s.urlQuery || undefined,
+    mode: s.mode,
+    title: s.title,
+  }));
+  try {
+    writeSavedTabs(saved);
+  } catch {
+    // best effort: a failed restore write must not break the tab
+  }
 }
 
 let browser: ServerBrowser | null = null;
@@ -169,9 +187,7 @@ async function pushFrame(state: TabState): Promise<void> {
 }
 
 function scheduleFrames(state: TabState): void {
-  if (state.frameTimer) {
-    clearInterval(state.frameTimer);
-  }
+  if (state.frameTimer) { clearInterval(state.frameTimer); }
   // 2 fps live updates: cheap enough over the editor connection, live
   // enough to prove typing and page updates in slice 1.
   state.frameTimer = setInterval(() => {
@@ -285,12 +301,11 @@ async function openTab(
   );
   panel.onDidDispose(
     () => {
-      if (state.frameTimer) {
-        clearInterval(state.frameTimer);
-      }
+      if (state.frameTimer) { clearInterval(state.frameTimer); }
       const t = state.tab;
       state.tab = null;
       tabs.delete(key);
+      persistTabs();
       // Capture target id first: the panel/webview is disposed here and
       // reading panel.webview inside onDidDispose throws.
       if (t) {
@@ -311,16 +326,15 @@ async function switchMode(
   const nonce = Buffer.from(String(Date.now())).toString('base64');
   const csp = state.panel.webview.cspSource;
   if (mode === 'direct') {
-    if (state.frameTimer) {
-      clearInterval(state.frameTimer);
-      state.frameTimer = null;
-    }
+    if (state.frameTimer) { clearInterval(state.frameTimer); }
+    state.frameTimer = null;
     const t = state.tab;
     state.tab = null;
     if (t) {
       await getBrowser().closePage(t.targetId, t.sessionId);
     }
     state.panel.webview.html = frameHtml(state.port, state.urlPath, nonce, csp, state.urlQuery);
+    persistTabs();
   } else {
     state.panel.webview.html = browserHtml(
       state.port,
@@ -557,7 +571,7 @@ class ServicesTreeProvider implements vscode.TreeDataProvider<ServiceNode> {
   refresh(): void { this._onDidChange.fire(undefined); }
 }
 
-export function activate(context: vscode.ExtensionContext): void {
+export async function activate(context: vscode.ExtensionContext): Promise<void> {
   // Activity bar side bar + status bar indicator (owner review: make the
   // extension visible in the activity bar and show an access indicator).
   const treeProvider = new ServicesTreeProvider();
@@ -694,13 +708,26 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
   );
   treeProvider.refresh();
+  // Slice 3 tab restore: re-open tabs that were alive when the window
+  // closed. Serial: each openTab awaits its first frame.
+  for (const saved of readSavedTabs()) {
+    const bad = validatePort(saved.port);
+    if (bad) {
+      continue;
+    }
+    await openTab(
+      context,
+      saved.port,
+      fullPath(saved.urlPath, saved.urlQuery ?? ''),
+      saved.mode === 'direct' ? 'direct' : 'browser',
+      saved.title || `:${saved.port}`,
+    ).catch(() => undefined);
+  }
 }
 
 export function deactivate(): void {
   for (const [, state] of tabs) {
-    if (state.frameTimer) {
-      clearInterval(state.frameTimer);
-    }
+    if (state.frameTimer) { clearInterval(state.frameTimer); }
   }
   tabs.clear();
   browser?.stop();
