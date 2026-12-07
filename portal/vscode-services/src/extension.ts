@@ -146,7 +146,7 @@ async function openPopupTab(targetId: string): Promise<string | null> {
   );
   const nonce = Buffer.from(String(Date.now())).toString('base64');
   panel.webview.html = browserHtml(port, urlPath, nonce, panel.webview.cspSource);
-  const key = tabKey(port, urlPath);
+  const key = `${port}${urlPath || '/'}:popup:${targetId}`;
   const state: TabState = {
     panel,
     port,
@@ -488,6 +488,9 @@ function asWebviewMsg(msg: unknown): WebviewIn | null {
 
 let watchersInstalled = false;
 const downloadNames = new Map<string, string>();
+// Tabs that saw willBegin for each download guid; the completed event
+// carries no URL, so this routes the "saved" notice to the same tabs.
+const downloadOwners = new Map<string, TabState[]>();
 
 function tabBySession(sessionId: string | undefined): TabState | undefined {
   if (!sessionId) {
@@ -531,6 +534,9 @@ function ensureWatchers(): void {
           canSelectMany: many,
         });
         if (!picked || picked.length === 0) {
+          // Dialog cancelled: tell the page so a hanging file input does
+          // not leave the user guessing.
+          noteStatus(state, 'upload cancelled');
           return;
         }
         await b
@@ -565,11 +571,13 @@ function ensureWatchers(): void {
         ? p.suggestedFilename
         : 'download';
     const name = sanitizeDownloadName(raw);
+    const url = typeof p.url === 'string' ? p.url : '';
+    const owners = ownersOf(url);
     if (guid) {
       downloadNames.set(guid, name);
+      downloadOwners.set(guid, owners);
     }
-    const url = typeof p.url === 'string' ? p.url : '';
-    for (const s of ownersOf(url)) {
+    for (const s of owners) {
       noteStatus(s, `downloading ${name}…`);
     }
   });
@@ -584,7 +592,16 @@ function ensureWatchers(): void {
       downloadNames.delete(guid);
     }
     const dir = downloadsDir();
-    for (const s of [...tabs.values()].filter((t) => t.tab)) {
+    // completed carries no URL: notify the tabs recorded at willBegin for
+    // this guid; unknown guids fall back to all open browser tabs.
+    const owners =
+      guid && downloadOwners.has(guid)
+        ? (downloadOwners.get(guid) as TabState[])
+        : [...tabs.values()].filter((t) => t.tab);
+    if (guid) {
+      downloadOwners.delete(guid);
+    }
+    for (const s of owners) {
       noteStatus(s, `saved ${name} to ${dir}`);
     }
   });

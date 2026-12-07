@@ -68,6 +68,10 @@ export class ServerBrowser {
   private transport: PipeTransport | null = null;
   private session: CdpSession | null = null;
   private starting: Promise<void> | null = null;
+  // Targets the extension created itself via openPage. Target discovery
+  // fires targetCreated for these too; the popup handler must ignore them
+  // or every openPage opens a duplicate popup tab for its own target.
+  private ownTargets = new Set<string>();
 
   constructor(
     private readonly opts: BrowserOptions,
@@ -142,10 +146,21 @@ export class ServerBrowser {
       if (!ti || ti.type !== 'page' || typeof ti.targetId !== 'string') {
         return;
       }
+      // Ignore targets the extension created itself: discovery fires for
+      // openPage's createTarget too, and a popup tab must come from a
+      // window.open (which sets openerId), not from our own open.
+      if (this.ownTargets.has(ti.targetId)) {
+        this.ownTargets.delete(ti.targetId);
+        return;
+      }
+      const openerId = typeof ti.openerId === 'string' ? ti.openerId : undefined;
+      if (!openerId) {
+        return;
+      }
       const url = typeof ti.url === 'string' ? ti.url : '';
       void this.popupHandler?.({
         targetId: ti.targetId,
-        openerId: typeof ti.openerId === 'string' ? ti.openerId : undefined,
+        openerId,
         url,
       });
     });
@@ -176,6 +191,7 @@ export class ServerBrowser {
       throw new Error('createTarget returned no targetId');
     }
     const targetId = created.targetId;
+    this.ownTargets.add(targetId);
     const sessionId = await attachToPageTarget(session, targetId);
     await session.send('Page.enable', {}, sessionId);
     // File chooser dialogs route to the host open dialog (see
