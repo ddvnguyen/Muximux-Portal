@@ -129,6 +129,13 @@ export class ServerBrowser {
   async openPage(url: string): Promise<TabHandle> {
     await this.start();
     const session = this.requireSession();
+    // Slice 3 popups: auto-attach window.open targets in the same browser
+    // so new windows are not dropped; Page.enable per target still applies.
+    await session.send('Target.setAutoAttach', {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    }).catch(() => undefined);
     const created = (await session.send('Target.createTarget', { url })) as {
       targetId?: unknown;
     };
@@ -197,6 +204,18 @@ export class ServerBrowser {
     await this.waitForLoad(sessionId, 15000).catch(() => undefined);
   }
 
+  async resize(sessionId: string, width: number, height: number): Promise<void> {
+    const session = this.requireSession();
+    await session.send('Page.setDeviceMetricsOverride', {
+      width,
+      height,
+      deviceScaleFactor: 1,
+      mobile: false,
+    }, sessionId);
+    await session.send('Emulation.setVisibleSize', { width, height }, sessionId).catch(() => undefined);
+  }
+
+
   async currentUrl(sessionId: string): Promise<string> {
     const session = this.requireSession();
     const res = (await session.send('Runtime.evaluate', {
@@ -241,12 +260,14 @@ export class ServerBrowser {
     type: 'keyDown' | 'keyUp' | 'rawKeyDown' | 'char',
     key: string,
     text?: string,
+    ctrl = false,
   ): Promise<void> {
     const session = this.requireSession();
     const params: Record<string, unknown> = {
       type,
       key,
       windowsVirtualKeyCode: key.length === 1 ? key.toUpperCase().charCodeAt(0) : undefined,
+      modifiers: ctrl ? 2 : 0,
     };
     if (text !== undefined) {
       params.text = text;

@@ -18,15 +18,20 @@ import { ServerBrowser, TabHandle, resolveBinary } from './browser';
 import {
   ServiceEntry,
   findService,
+  fullPath,
   loadServices,
   realPortalTools,
+  splitPathQuery,
+  tabKey,
   validatePort,
 } from './services';
+
 
 interface TabState {
   panel: vscode.WebviewPanel;
   port: number;
   urlPath: string;
+  urlQuery: string;
   mode: 'browser' | 'direct';
   tab: TabHandle | null;
   frameTimer: NodeJS.Timeout | null;
@@ -59,17 +64,14 @@ function getBrowser(): ServerBrowser {
   return browser;
 }
 
-function tabKey(port: number, urlPath: string): string {
-  return `${port}${urlPath || '/'}`;
-}
-
 function frameHtml(
   port: number,
   urlPath: string,
   nonce: string,
   cspSource: string,
+  urlQuery = '',
 ): string {
-  const frameSrc = `/proxy/${port}${urlPath || '/'}`;
+  const frameSrc = `/proxy/${port}${urlPath || '/'}${urlQuery}`;
   return `<!doctype html>
 <html><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${cspSource} data:; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; frame-src ${cspSource};">
@@ -112,8 +114,10 @@ html,body{margin:0;height:100%;background:#111;color:#eee;font:14px system-ui;ov
 const vs = acquireVsCodeApi();
 const shot = document.getElementById('shot');
 const status = document.getElementById('status');
-let scale = 1, imgW = 0, imgH = 0;
-function toPage(e){ const r = shot.getBoundingClientRect(); return { x: Math.round((e.clientX - r.left) * scale), y: Math.round((e.clientY - r.top) * scale) }; }
+let scale = 1, imgW = 0, imgH = 0, lastW = 0, lastH = 0;
+function viewport() { const w = Math.max(320, Math.floor(window.innerWidth)); const h = Math.max(240, Math.floor(window.innerHeight - 4)); return { w, h }; }
+function noteSize(force) { const v = viewport(); if (force || v.w !== lastW || v.h !== lastH) { lastW = v.w; lastH = v.h; vs.postMessage({ type: 'viewport', width: v.w, height: v.h }); } }
+window.addEventListener('resize', () => noteSize(false));
 window.addEventListener('message', (ev) => {
   const m = ev.data;
   if (m && m.type === 'frame' && typeof m.png === 'string') {
@@ -127,7 +131,9 @@ shot.addEventListener('click', (e) => { const p = toPage(e); vs.postMessage({ ty
 shot.addEventListener('mousemove', (e) => { if (e.buttons) { const p = toPage(e); vs.postMessage({ type: 'move', x: p.x, y: p.y }); } });
 shot.addEventListener('wheel', (e) => { e.preventDefault(); const p = toPage(e); vs.postMessage({ type: 'wheel', x: p.x, y: p.y, deltaY: e.deltaY }); }, { passive: false });
 document.addEventListener('keydown', (e) => {
-  e.preventDefault(); vs.postMessage({ type: 'key', key: e.key });
+  e.preventDefault();
+  if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C')) { try { const sel = String(window.getSelection()); if (sel) { vs.postMessage({ type: 'copy', text: sel }); } } catch {} }
+  vs.postMessage({ type: 'key', key: e.key, ctrl: e.ctrlKey, meta: e.metaKey, shift: e.shiftKey });
 });
 document.getElementById('back').addEventListener('click', () => vs.postMessage({ type: 'back' }));
 document.getElementById('fwd').addEventListener('click', () => vs.postMessage({ type: 'fwd' }));
@@ -139,6 +145,7 @@ window.addEventListener('multica:navigate', (ev) => {
   if (typeof detail === 'string') { next = detail; } else if (detail && typeof detail.path === 'string') { next = detail.path; }
   if (next) { vs.postMessage({ type: 'go', url: next }); }
 });
+noteSize(true);
 vs.postMessage({ type: 'ready' });
 </script>
 </body></html>`;
@@ -187,26 +194,43 @@ async function openTab(
   if (!urlPath.startsWith('/')) {
     urlPath = '/' + urlPath;
   }
-  const key = tabKey(port, urlPath);
+  const { urlPath: pathOnly, urlQuery } = splitPathQuery(urlPath);
+  const key = tabKey(port, pathOnly);
   const existing = tabs.get(key);
   // Tab-per-page hosts MUST forward query changes to an already-open
   // webview (same port+path, new query or mode): re-render, don't reveal.
   if (existing) {
+    let dirty = false;
+    if (existing.urlQuery !== urlQuery) {
+      existing.urlQuery = urlQuery;
+      dirty = true;
+    }
     if (existing.mode !== mode) {
       await switchMode(existing, mode, context);
-    } else if (mode === 'browser' && existing.tab) {
-      await getBrowser()
-        .navigate(
-          existing.tab.sessionId,
-          `http://127.0.0.1:${port}${urlPath}`,
-        )
-        .then(() => pushFrame(existing))
-        .catch((err: Error) =>
-          existing.panel.webview.postMessage({
-            type: 'status',
-            text: `navigate failed: ${err.message}`,
-          }),
+    } else if (dirty) {
+      if (mode === 'browser' && existing.tab) {
+        await getBrowser()
+          .navigate(
+            existing.tab.sessionId,
+            `http://127.0.0.1:${port}${fullPath(existing.urlPath, existing.urlQuery)}`,
+          )
+          .then(() => pushFrame(existing))
+          .catch((err: Error) =>
+            existing.panel.webview.postMessage({
+              type: 'status',
+              text: `navigate failed: ${err.message}`,
+            }),
+          );
+      } else if (mode === 'direct') {
+        const nonce = Buffer.from(String(Date.now())).toString('base64');
+        existing.panel.webview.html = frameHtml(
+          port,
+          pathOnly,
+          nonce,
+          existing.panel.webview.cspSource,
+          urlQuery,
         );
+      }
     }
     existing.panel.reveal(vscode.ViewColumn.Active);
     return;
@@ -221,7 +245,8 @@ async function openTab(
   const state: TabState = {
     panel,
     port,
-    urlPath,
+    urlPath: pathOnly,
+    urlQuery,
     mode,
     tab: null,
     frameTimer: null,
@@ -232,12 +257,12 @@ async function openTab(
   const nonce = Buffer.from(String(Date.now())).toString('base64');
   const csp = panel.webview.cspSource;
   if (mode === 'direct') {
-    panel.webview.html = frameHtml(port, urlPath, nonce, csp);
+    panel.webview.html = frameHtml(port, pathOnly, nonce, csp, urlQuery);
   } else {
-    panel.webview.html = browserHtml(port, urlPath, nonce, csp);
+    panel.webview.html = browserHtml(port, pathOnly, nonce, csp);
     try {
       state.tab = await getBrowser().openPage(
-        `http://127.0.0.1:${port}${urlPath}`,
+        `http://127.0.0.1:${port}${pathOnly}${urlQuery}`,
       );
     } catch (err) {
       panel.webview.postMessage({
@@ -295,7 +320,7 @@ async function switchMode(
     if (t) {
       await getBrowser().closePage(t.targetId, t.sessionId);
     }
-    state.panel.webview.html = frameHtml(state.port, state.urlPath, nonce, csp);
+    state.panel.webview.html = frameHtml(state.port, state.urlPath, nonce, csp, state.urlQuery);
   } else {
     state.panel.webview.html = browserHtml(
       state.port,
@@ -304,7 +329,7 @@ async function switchMode(
       csp,
     );
     state.tab = await getBrowser().openPage(
-      `http://127.0.0.1:${state.port}${state.urlPath}`,
+      `http://127.0.0.1:${state.port}${fullPath(state.urlPath, state.urlQuery)}`,
     );
     scheduleFrames(state);
     await pushFrame(state);
@@ -317,7 +342,13 @@ interface WebviewIn {
   y?: unknown;
   deltaY?: unknown;
   key?: unknown;
+  ctrl?: unknown;
+  meta?: unknown;
+  shift?: unknown;
   url?: unknown;
+  text?: unknown;
+  width?: unknown;
+  height?: unknown;
 }
 
 /** Webview posts {type, ...}; fields stay unknown until each case narrows. */
@@ -370,8 +401,14 @@ async function handleWebviewMessage(
     case 'key':
       if (tab && typeof inMsg.key === 'string') {
         const key = inMsg.key;
-        if (key.length === 1) {
+        if (key.length === 1 && !inMsg.ctrl && !inMsg.meta) {
           await b.insertText(tab.sessionId, key);
+        } else if (key.length === 1 && (inMsg.ctrl || inMsg.meta)) {
+          // Ctrl/⌘ combos (copy/paste/cut/select-all): page handles them
+          // via the key event; clipboard text itself travels as paste/copy.
+          const code = key.toUpperCase();
+          await b.key(tab.sessionId, 'rawKeyDown', code, undefined, true);
+          await b.key(tab.sessionId, 'keyUp', code, undefined, true);
         } else if (key === 'Enter') {
           await b.key(tab.sessionId, 'rawKeyDown', 'Enter', '\r');
         } else if (key === 'Backspace') {
@@ -382,6 +419,8 @@ async function handleWebviewMessage(
           await b.key(tab.sessionId, 'rawKeyDown', key);
         } else if (key === 'Escape') {
           await b.key(tab.sessionId, 'rawKeyDown', 'Escape');
+        } else if (key === 'Delete') {
+          await b.key(tab.sessionId, 'rawKeyDown', 'Delete');
         }
         await pushFrame(state);
       }
@@ -444,6 +483,35 @@ async function handleWebviewMessage(
       if (tab) {
         await b.reload(tab.sessionId);
         await pushFrame(state);
+      }
+      break;
+    case 'viewport':
+      if (
+        tab &&
+        typeof inMsg.width === 'number' &&
+        typeof inMsg.height === 'number'
+      ) {
+        const w = Math.max(320, Math.min(3840, Math.floor(inMsg.width)));
+        const h = Math.max(240, Math.min(2160, Math.floor(inMsg.height)));
+        await b.resize(tab.sessionId, w, h).catch((err: Error) =>
+          state.panel.webview.postMessage({
+            type: 'status',
+            text: `resize failed: ${err.message}`,
+          }),
+        );
+        await pushFrame(state);
+      }
+      break;
+    case 'paste':
+      if (tab && typeof inMsg.text === 'string' && inMsg.text) {
+        await b.insertText(tab.sessionId, inMsg.text.slice(0, 4096));
+        await pushFrame(state);
+      }
+      break;
+    case 'copy':
+      if (typeof inMsg.text === 'string' && inMsg.text) {
+        await vscode.env.clipboard.writeText(inMsg.text.slice(0, 65536));
+        state.panel.webview.postMessage({ type: 'status', text: 'copied' });
       }
       break;
     case 'toDirect':

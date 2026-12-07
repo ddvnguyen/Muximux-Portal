@@ -7,10 +7,15 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
+  fullPath,
   loadServices,
   parseRow,
+  readSavedTabs,
   readUserState,
+  splitPathQuery,
+  tabKey,
   validatePort,
+  writeSavedTabs,
   writeUserState,
 } from '../services.js';
 
@@ -80,6 +85,23 @@ describe('user state round-trip', () => {
   });
 });
 
+describe('saved tabs', () => {
+  it('round-trips and rejects bad rows', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'svc-tabs-'));
+    const file = path.join(dir, 'tabs.json');
+    writeSavedTabs(
+      [{ port: 4320, urlPath: '/', urlQuery: '?x=1', mode: 'browser', title: ':4320' }],
+      file,
+    );
+    assert.deepEqual(readSavedTabs(file), [
+      { port: 4320, urlPath: '/', urlQuery: '?x=1', mode: 'browser', title: ':4320' },
+    ]);
+    fs.writeFileSync(file, JSON.stringify([{ port: 'x' }, { port: 1 }]));
+    assert.deepEqual(readSavedTabs(file), []);
+    assert.deepEqual(readSavedTabs(path.join(dir, 'missing.json')), []);
+  });
+});
+
 describe('validatePort', () => {
   it('accepts any port 1-65535 with no deny list (plan v4 Q3)', () => {
     assert.equal(validatePort(4320), null);
@@ -92,5 +114,20 @@ describe('validatePort', () => {
     assert.ok(validatePort(0));
     assert.ok(validatePort(70000));
     assert.ok(validatePort(NaN));
+  });
+});
+
+describe('path query', () => {
+  it('splits path and query', () => {
+    assert.deepEqual(splitPathQuery('/a?b=1'), { urlPath: '/a', urlQuery: '?b=1' });
+    assert.deepEqual(splitPathQuery('/a'), { urlPath: '/a', urlQuery: '' });
+    assert.deepEqual(splitPathQuery(''), { urlPath: '/', urlQuery: '' });
+  });
+
+  it('joins path and query, keys tabs without the query', () => {
+    assert.equal(fullPath('/a', '?b=1'), '/a?b=1');
+    assert.equal(fullPath('/a'), '/a');
+    assert.equal(tabKey(4320, '/a'), '4320/a');
+    assert.equal(tabKey(4320, '/a', '?b=1'), '4320/a?b=1');
   });
 });

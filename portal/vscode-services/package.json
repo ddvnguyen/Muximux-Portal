@@ -27,8 +27,8 @@
         "title": "Services: Open Named Service..."
       },
       {
-        "command": "services.openAccess",
-        "title": "Services: Open Access Address..."
+        "command": "services.openServiceByName",
+        "title": "Services: Open Service"
       },
       {
         "command": "services.registerService",

@@ -29,10 +29,48 @@ export function servicesFile(dir?: string): string {
   return path.join(dir ?? portalDir(), 'services.tsv');
 }
 
+function tabStateFile(): string {
+  const base =
+    process.env.XDG_CONFIG_HOME ?? path.join(os.homedir(), '.config');
+  return path.join(base, 'vscode-services', 'tabs.json');
+}
 function userStateFile(): string {
   const base =
     process.env.XDG_CONFIG_HOME ?? path.join(os.homedir(), '.config');
   return path.join(base, 'vscode-services', 'services.json');
+}
+
+export interface SavedTab {
+  port: number;
+  urlPath: string;
+  urlQuery?: string;
+  mode: 'browser' | 'direct';
+  title: string;
+}
+
+export function readSavedTabs(file?: string): SavedTab[] {
+  try {
+    const raw = fs.readFileSync(file ?? tabStateFile(), 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return (parsed as SavedTab[]).filter(
+      (t) =>
+        t &&
+        typeof t === 'object' &&
+        Number.isInteger((t as SavedTab).port) &&
+        typeof (t as SavedTab).urlPath === 'string',
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function writeSavedTabs(tabs: SavedTab[], file?: string): void {
+  const target = file ?? tabStateFile();
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, JSON.stringify(tabs, null, 2) + '\n', { mode: 0o600 });
 }
 
 export interface UserState {
@@ -124,6 +162,25 @@ export function findService(
   services: ServiceEntry[],
 ): ServiceEntry | undefined {
   return services.find((s) => s.name === name);
+}
+
+/** Split '/path?query' into path and query (query keeps the leading '?'). */
+export function splitPathQuery(raw: string): { urlPath: string; urlQuery: string } {
+  const q = raw.indexOf('?');
+  if (q < 0) {
+    return { urlPath: raw || '/', urlQuery: '' };
+  }
+  return { urlPath: raw.slice(0, q) || '/', urlQuery: raw.slice(q) };
+}
+
+/** Rejoin path + query. */
+export function fullPath(urlPath: string, urlQuery = ''): string {
+  return `${urlPath || '/'}${urlQuery}`;
+}
+
+/** Tab identity: port + path. Query changes re-render the same tab. */
+export function tabKey(port: number, urlPath: string, urlQuery = ''): string {
+  return `${port}${urlPath || '/'}${urlQuery}`;
 }
 
 /** Port allowlist for "open by number": 1-65535 with no deny list.
