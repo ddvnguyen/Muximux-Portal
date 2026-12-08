@@ -1,5 +1,6 @@
-out/**
 node_modules/**
 .vscode-test/**
 *.vsix
-src/**/*.map
+src/**
+out/**/*.map
+package-lock.json
