@@ -1,0 +1,86 @@
+{
+  "name": "vscode-services",
+  "displayName": "Services",
+  "description": "Open any localhost port in a VS Code tab: server-browser rendering or a direct code-server proxy frame.",
+  "version": "0.1.0",
+  "publisher": "ddvnguyen",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onCommand:services.openPort",
+    "onView:services.sidebar"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "services.openPort",
+        "title": "Services: Open Port in Tab..."
+      },
+      {
+        "command": "services.openService",
+        "title": "Services: Open Named Service..."
+      },
+      {
+        "command": "services.openServiceByName",
+        "title": "Services: Open Service"
+      },
+      {
+        "command": "services.registerService",
+        "title": "Services: Register Service..."
+      },
+      {
+        "command": "services.removeService",
+        "title": "Services: Remove Service..."
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "services",
+          "title": "Services",
+          "icon": "resources/services.svg"
+        }
+      ]
+    },
+    "views": {
+      "services": [
+        {
+          "id": "services.sidebar",
+          "name": "Services",
+          "type": "tree"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "services.registerService",
+          "when": "view == services.sidebar",
+          "group": "navigation@1"
+        },
+        {
+          "command": "services.removeService",
+          "when": "view == services.sidebar",
+          "group": "navigation@2"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "test": "node --test out/test/*.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.5.0"
+  }
+}
