@@ -128,6 +128,9 @@ VALID_SCHEMES = frozenset({"http", "https"})
 
 DEFAULT_BASE_DOMAIN = "ddvnguyen.com"
 DEFAULT_TAILNET_IP = "100.108.233.103"
+# CGNAT (IPv4) and the Tailscale ULA (IPv6) ranges: a client inside them
+# reached Caddy over the tailnet, not through the Cloudflare tunnel.
+TAILNET_RANGES = ("100.64.0.0/10", "fd7a:115c:a1e0::/48")
 DEFAULT_SERVICES_API_ADDR = "127.0.0.1:3742"
 DEFAULT_CADDY_ADMIN = "127.0.0.1:2019"
 
@@ -304,6 +307,29 @@ def _service_reverse_proxy_route(svc: dict, base_domain: str) -> dict:
     }
 
 
+def _via_header_routes() -> list[dict]:
+    """M-835: label the path every response was served over.
+
+    ``X-Via: tailnet`` when the client arrived over Tailscale, ``cloudflare``
+    when the request carries Cf-Ray (the tunnel origin), ``direct`` otherwise
+    (LAN). The handlers are non-terminal middleware so evaluation continues
+    into the vhost route below them; without that the label would replace the
+    response instead of decorating it.
+    """
+
+    def stamp(value: str) -> dict:
+        return {
+            "handle": [{"handler": "headers", "response": {"set": {"X-Via": [value]}}}],
+            "terminal": False,
+        }
+
+    tailnet = stamp("tailnet")
+    tailnet["match"] = [{"remote_ip": {"ranges": list(TAILNET_RANGES)}}]
+    cloudflare = stamp("cloudflare")
+    cloudflare["match"] = [{"header": {"Cf-Ray": ["*"]}}]
+    return [tailnet, cloudflare, stamp("direct")]
+
+
 def normalize_host(value: str) -> str:
     """Reduce a URL or host string to a bare lowercase hostname (no scheme, port or path)."""
     host = (value or "").strip()
@@ -431,6 +457,7 @@ def build_caddy_config(
 ) -> dict:
     """Build complete Caddy v2 JSON config for allowlist-only wildcard + portal hosts."""
     routes: list[dict] = []
+    routes.extend(_via_header_routes())
     routes.extend(
         _portal_host_routes(
             base_domain,
