@@ -104,16 +104,22 @@ def test_caddy_json_serves_tailnet_host():
 
 def test_caddy_json_labels_serving_path_with_x_via():
     """M-835: every response carries X-Via naming the path it was served over."""
-    cfg = serviceslib.build_caddy_config([])
+    cfg = serviceslib.build_caddy_config(
+        [], tailnet_hosts=["https://cachyos-server-01.zubron-denebola.ts.net"]
+    )
     routes = cfg["apps"]["http"]["servers"]["portal_http"]["routes"]
-    stamps = [r["handle"][0]["response"]["set"]["X-Via"][0] for r in routes[:3]]
-    assert stamps == ["tailnet", "cloudflare", "direct"]
+    stamps = [r["handle"][0]["response"]["set"]["X-Via"][0] for r in routes[:4]]
+    assert stamps == ["tailnet", "tailnet", "cloudflare", "direct"]
+    # tailscale serve terminates TLS and proxies over loopback, so the host
+    # match is what actually fires for a tailnet browser.
+    assert routes[0]["match"][0]["host"] == ["cachyos-server-01.zubron-denebola.ts.net"]
+    assert routes[1]["match"][0]["remote_ip"]["ranges"] == ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
+    assert routes[2]["match"][0]["header"] == {"Cf-Ray": ["*"]}
+    assert "match" not in routes[3]
     # Middleware, not replacements: the vhost route below still answers.
-    assert all(r["terminal"] is False for r in routes[:3])
-    assert routes[0]["match"][0]["remote_ip"]["ranges"] == ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
-    assert routes[1]["match"][0]["header"] == {"Cf-Ray": ["*"]}
-    assert "match" not in routes[2]
-    assert routes[3]["match"][0]["host"][0] == "portal.ddvnguyen.com"
+    assert all(r["terminal"] is False for r in routes[:4])
+    assert routes[4]["match"][0]["host"][0] == "portal.ddvnguyen.com"
+    assert "host" not in routes[1]["match"][0]
 
 
 def test_normalize_host_accepts_url_and_bare_name():

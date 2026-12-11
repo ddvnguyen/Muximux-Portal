@@ -307,14 +307,18 @@ def _service_reverse_proxy_route(svc: dict, base_domain: str) -> dict:
     }
 
 
-def _via_header_routes() -> list[dict]:
+def _via_header_routes(
+    *, tailnet_hosts: tuple[str, ...] | list[str] = ()
+) -> list[dict]:
     """M-835: label the path every response was served over.
 
-    ``X-Via: tailnet`` when the client arrived over Tailscale, ``cloudflare``
-    when the request carries Cf-Ray (the tunnel origin), ``direct`` otherwise
-    (LAN). The handlers are non-terminal middleware so evaluation continues
-    into the vhost route below them; without that the label would replace the
-    response instead of decorating it.
+    ``X-Via: tailnet`` when the request came in on the tailnet hostname or from
+    a tailnet address, ``cloudflare`` when the tunnel stamped Cf-Ray, and
+    ``direct`` otherwise (LAN). The tailnet-hostname match is the one that
+    fires in practice: ``tailscale serve`` terminates TLS on :443 and proxies
+    to Caddy over loopback, so the remote address is 127.0.0.1 by the time the
+    request arrives. All handlers are non-terminal middleware, so evaluation
+    continues into the vhost route below them.
     """
 
     def stamp(value: str) -> dict:
@@ -323,11 +327,21 @@ def _via_header_routes() -> list[dict]:
             "terminal": False,
         }
 
-    tailnet = stamp("tailnet")
-    tailnet["match"] = [{"remote_ip": {"ranges": list(TAILNET_RANGES)}}]
+    routes: list[dict] = []
+    hosts = [normalize_host(host) for host in tailnet_hosts]
+    hosts = [host for host in hosts if host]
+    if hosts:
+        by_host = stamp("tailnet")
+        by_host["match"] = [{"host": hosts}]
+        routes.append(by_host)
+    by_ip = stamp("tailnet")
+    by_ip["match"] = [{"remote_ip": {"ranges": list(TAILNET_RANGES)}}]
+    routes.append(by_ip)
     cloudflare = stamp("cloudflare")
     cloudflare["match"] = [{"header": {"Cf-Ray": ["*"]}}]
-    return [tailnet, cloudflare, stamp("direct")]
+    routes.append(cloudflare)
+    routes.append(stamp("direct"))
+    return routes
 
 
 def normalize_host(value: str) -> str:
@@ -457,7 +471,7 @@ def build_caddy_config(
 ) -> dict:
     """Build complete Caddy v2 JSON config for allowlist-only wildcard + portal hosts."""
     routes: list[dict] = []
-    routes.extend(_via_header_routes())
+    routes.extend(_via_header_routes(tailnet_hosts=tailnet_hosts))
     routes.extend(
         _portal_host_routes(
             base_domain,
