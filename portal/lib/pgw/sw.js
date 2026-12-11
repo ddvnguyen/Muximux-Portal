@@ -59,6 +59,9 @@ self.addEventListener('fetch', e => {
   }
   const m = u.pathname.match(PRE);
   if (m) {
+    // M-845: stop Muximux's appended fetch listener (sw.js:185) from
+    // re-intercepting /p/<port>/... requests (notably /p/*/api/*).
+    e.stopImmediatePropagation();
     if (e.request.mode === 'navigate') {
       // A claimed top-level deep link may redirect from /p/N/... to the
       // portal shell. Do not label the resulting shell client as an app.

@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """portal-muximux-sync (M-195/M-237): make a Muximux instance mirror the port registry.
 
-  portal-muximux-sync [--base URL] [--mode proxy|tailnet] [--dry-run]
+  portal-muximux-sync [--base URL] [--mode proxy|native|tailnet] [--dry-run]
 
 Source of truth: `bin/ports list --json` (portal.tab true|auto) + extra-apps.json.
 mode proxy   : apps reachable at http://127.0.0.1:PORT, embedded via Muximux /proxy/<slug>/ (Cloudflare door).
