@@ -1,0 +1,13 @@
+[Unit]
+Description=Sync port registry -> Muximux apps (M-195/M-845)
+After=portal-muximux.service portal-lease.service portal-ports-api.service
+Wants=portal-ports-api.service
+
+[Service]
+Type=oneshot
+User=portal
+Environment=PORTAL_CONFIG_DIR=/mnt/workspace/portal-config
+ExecStart=/mnt/workspace/portal/bin/portal-muximux-sync --base http://127.0.0.1:45001 --mode native
+
+[Install]
+WantedBy=multi-user.target

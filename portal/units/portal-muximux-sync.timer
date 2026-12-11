@@ -1,0 +1,10 @@
+[Unit]
+Description=Sync port registry -> Muximux every 60 s (M-195/M-845)
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

@@ -236,27 +236,13 @@ def _load_deny():
         return None  # fail closed: caller keeps last-known
 
 
-def allowed_ports(force=False):
-    """Registry ∪ leases, minus deny list; cached 5s.
+def _refresh_allowlist_sync():
+    """Synchronously fetch registry/leases/deny and update ``_cache``.
 
-    On the live (event-loop) hot path a stale cache is returned immediately
-    and a background refresh is scheduled, so a 30-way burst never blocks on
-    the 3726 registry fetch (M-845). Forced refreshes (port_allowed miss)
-    and out-of-loop callers (tests) still fetch synchronously.
+    Fail-closed: an unreadable deny list (or any fetch error) keeps the
+    last-known allow set and only bumps the cache timestamp. Safe to call
+    from a worker thread via ``_refresh_allowlist_async``.
     """
-    if time.time() - _cache["t"] < CACHE_SECONDS:
-        return _cache["allow"]
-    # Non-blocking path: when running inside the aiohttp event loop and not
-    # explicitly forced, do not fetch inline; schedule a background refresh
-    # and serve the (possibly stale) cached set.
-    try:
-        loop = asyncio.get_event_loop()
-        in_loop = loop.is_running()
-    except RuntimeError:
-        in_loop = False
-    if in_loop and not force:
-        _schedule_allowlist_refresh(loop)
-        return _cache["allow"]
     try:
         with urllib.request.urlopen(REGISTRY_URL, timeout=2) as r:
             reg = json.load(r)
@@ -283,7 +269,46 @@ def allowed_ports(force=False):
         print(f"portal-gw: allowlist refresh failed ({e!r}), keeping stale",
               flush=True)
         _cache["t"] = time.time()
+
+
+def allowed_ports(force=False):
+    """Registry ∪ leases, minus deny list; cached 5s.
+
+    On the live (event-loop) hot path a stale cache is returned immediately
+    (no fetch), so a 30-way burst never blocks on the 3726 registry fetch
+    (M-845). Forced refreshes (port_allowed miss) and out-of-loop callers
+    (tests) fetch synchronously via ``_refresh_allowlist_sync``.
+    """
+    if time.time() - _cache["t"] < CACHE_SECONDS and not force:
+        return _cache["allow"]
+    # Non-blocking path: when running inside the aiohttp event loop and not
+    # explicitly forced, do not fetch inline; serve the (possibly stale)
+    # cached set. The background loop (and forced refreshes) update it.
+    try:
+        loop = asyncio.get_event_loop()
+        in_loop = loop.is_running()
+    except RuntimeError:
+        in_loop = False
+    if in_loop and not force:
+        return _cache["allow"]
+    _refresh_allowlist_sync()
     return _cache["allow"]
+
+
+async def _refresh_allowlist_async(app):
+    """Non-blocking allowlist refresh for the background loop (M-845).
+
+    Runs the synchronous fetch in a worker thread so the aiohttp event loop
+    never blocks on urllib. Failures are logged and swallowed so the loop
+    survives. ``app`` is accepted for API compatibility (aiohttp session
+    hook point) but the fetch uses the existing sync path.
+    """
+    loop = asyncio.get_event_loop()
+    try:
+        await loop.run_in_executor(None, _refresh_allowlist_sync)
+    except Exception as e:
+        print(f"portal-gw: async allowlist refresh failed ({e!r})",
+              flush=True)
 
 
 def port_allowed(port):
@@ -1193,19 +1218,22 @@ async def gw(request):
     if not SITE_CONFIGURED and (request.remote or "") not in ("127.0.0.1", "::1"):
         return web.Response(status=503, text="portal-gw: no origin hosts configured (PORTAL_CONFIG_DIR)")
     port = int(request.match_info["port"])
+    # M-845: resolve the port profile once per request (cached) instead of
+    # re-reading/re-parsing port-profiles.yaml on every helper call.
+    _prof = port_profile(port)
     rest = "/" + request.match_info.get("rest", "")
     if not port_allowed(port):
         return web.Response(status=403, text="port denied")
     _method = request.method.upper()
     _is_ws = request.headers.get("Upgrade", "").lower() == "websocket"
     if _method in ("POST", "PUT", "PATCH", "DELETE") or _is_ws:
-        if not origin_allowed(request, port):
+        if not origin_allowed(request, port, _prof):
             return web.Response(status=403, text="origin denied")
     if request.query_string:
         rest += "?" + request.query_string
-    _host = port_upstream_host(port)
+    _host = port_upstream_host(port, _prof)
     up = f"http://{_host}:{port}"
-    sess = port_session(request.app, port)
+    sess = port_session(request.app, port, _prof)
     # M-551: strip edge-asserted identity FIRST so a forgery can never be
     # proxied or mistaken downstream, then optionally mint a portal
     # session BEFORE proxying: the minted cookies both reach the browser
@@ -1215,7 +1243,7 @@ async def gw(request):
     # fails; all three fall through to the normal upstream (OTP form).
     _edge_headers = strip_spoofable_identity(request.headers)
     _minted_cookies = []
-    if port_auto_login(port) and not has_auth_cookie(request.headers.get("Cookie", "")):
+    if port_auto_login(port, _prof) and not has_auth_cookie(request.headers.get("Cookie", "")):
         if auto_login_identity(request, _edge_headers, trusted_tailnet_peer(request)):
             _secret = portal_login_secret()
             if _secret:
@@ -1227,7 +1255,7 @@ async def gw(request):
            and k.lower() not in SPOOFABLE_IDENTITY_HEADERS
            and k.lower() not in ("host", "accept-encoding", "origin",
                                  "referer", "sec-fetch-site")}
-    if port_is_loopback_source(port):
+    if port_is_loopback_source(port, _prof):
         # M-379: upstream fences (git-graph isLoopbackRequest) reject any request
         # carrying proxy identity headers; the loopback source is the identity.
         for _k in [k for k in hdr if k.lower() in PROXY_IDENTITY]:
@@ -1244,7 +1272,7 @@ async def gw(request):
         _ck_key = "Cookie" if "Cookie" in hdr else "cookie" if "cookie" in hdr else "Cookie"
         hdr[_ck_key] = (hdr[_ck_key] + "; " + _fresh) if hdr.get(_ck_key) else _fresh
     hdr["Host"] = f"localhost:{port}"
-    _omode = str(port_origin_mode(port)).strip()
+    _omode = str(port_origin_mode(port, _prof)).strip()
     if "Origin" in request.headers:
         if _omode.lower() == "none":
             pass  # validate above, but do not forward Origin upstream
@@ -1401,14 +1429,14 @@ async def gw(request):
 async def _allowlist_refresh_loop(app):
     """Periodically refresh the allowlist cache without blocking the loop (M-845)."""
     while True:
-        await _refresh_allowlist_async(app)
+        try:
+            await _refresh_allowlist_async(app)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"portal-gw: allowlist refresh loop error ({e!r})",
+                  flush=True)
         await asyncio.sleep(CACHE_SECONDS)
-
-
-def _schedule_allowlist_refresh(loop):
-    # Best-effort: if a refresh loop is running via init, do nothing; the
-    # loop will pick up the stale cache on its next tick. Kept for API compat.
-    return
 
 
 async def init(app):
