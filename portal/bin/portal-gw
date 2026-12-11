@@ -236,9 +236,26 @@ def _load_deny():
         return None  # fail closed: caller keeps last-known
 
 
-def allowed_ports():
-    """Registry ∪ leases, minus deny list; cached 5s."""
+def allowed_ports(force=False):
+    """Registry ∪ leases, minus deny list; cached 5s.
+
+    On the live (event-loop) hot path a stale cache is returned immediately
+    and a background refresh is scheduled, so a 30-way burst never blocks on
+    the 3726 registry fetch (M-845). Forced refreshes (port_allowed miss)
+    and out-of-loop callers (tests) still fetch synchronously.
+    """
     if time.time() - _cache["t"] < CACHE_SECONDS:
+        return _cache["allow"]
+    # Non-blocking path: when running inside the aiohttp event loop and not
+    # explicitly forced, do not fetch inline; schedule a background refresh
+    # and serve the (possibly stale) cached set.
+    try:
+        loop = asyncio.get_event_loop()
+        in_loop = loop.is_running()
+    except RuntimeError:
+        in_loop = False
+    if in_loop and not force:
+        _schedule_allowlist_refresh(loop)
         return _cache["allow"]
     try:
         with urllib.request.urlopen(REGISTRY_URL, timeout=2) as r:
@@ -303,19 +320,59 @@ def port_allowed(port):
         for stale_port in oldest:
             del _forced_refresh[stale_port]
     _cache["t"] = 0.0  # invalidate so allowed_ports() really re-fetches
-    allowed = allowed_ports()
+    allowed = allowed_ports(force=True)
     return port in allowed
 
 
+_profiles_cache = {"key": None, "profiles": {}}
+
+
 def _load_profiles():
+    """Load port-profiles.yaml, cached in memory keyed on (path, mtime_ns, size).
+
+    The gateway resolves a profile on every proxied request; re-reading and
+    re-parsing the YAML (pure-Python safe_load, ~9.6 ms) on each call blocked
+    the single-threaded aiohttp event loop under concurrent load (M-845).
+    Invalidate automatically when the file changes (mtime or size).
+    """
+    try:
+        st = os.stat(PROFILES_FILE)
+        key = (PROFILES_FILE, getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)), st.st_size)
+    except OSError:
+        key = (PROFILES_FILE, None, None)
+    cached = _profiles_cache
+    if cached.get("key") == key:
+        return cached["profiles"]
+    profiles = {}
     try:
         import yaml
-        with open(PROFILES_FILE) as f:
-            data = yaml.safe_load(f) or {}
-        return data.get("profiles") or {}
+        # Prefer the C (fast) loader when available; fall back to safe_load.
+        loader = getattr(yaml, "CSafeLoader", None)
+        try:
+            with open(PROFILES_FILE) as f:
+                if loader is not None:
+                    data = yaml.load(f, Loader=loader)
+                else:
+                    data = yaml.safe_load(f)
+        except Exception:
+            with open(PROFILES_FILE) as f:
+                data = yaml.safe_load(f)
+        data = data or {}
+        # Also tolerate a JSON-encoded profiles file.
+        if not isinstance(data, dict):
+            try:
+                import json as _json
+                with open(PROFILES_FILE) as f:
+                    data = _json.load(f) or {}
+            except Exception:
+                data = {}
+        profiles = (data.get("profiles") if isinstance(data, dict) else None) or {}
     except Exception as e:
         print(f"portal-gw: profiles load failed ({e})", flush=True)
-        return {}
+        profiles = {}
+    cached["key"] = key
+    cached["profiles"] = profiles
+    return profiles
 
 
 def port_profile(port):
@@ -326,11 +383,12 @@ def port_profile(port):
     return {}
 
 
-def port_origin_mode(port):
-    mode = port_profile(port).get("origin", "rewrite")
+def port_origin_mode(port, profile=None):
+    _p = profile if isinstance(profile, dict) else port_profile(port)
+    mode = _p.get("origin", "rewrite")
     return "rewrite" if mode is None else mode
 
-def port_loopback_map(port):
+def port_loopback_map(port, profile=None):
     """Ports whose loopback absolute URLs the shim maps to /p/<port>/.
 
     M-372: DSH plugin JS (billion-context `__BILI__.origin`) calls
@@ -341,15 +399,17 @@ def port_loopback_map(port):
     each target must pass the gateway allowlist at request time.
     """
     try:
-        raw = port_profile(port).get("loopback_map") or []
+        _p = profile if isinstance(profile, dict) else port_profile(port)
+        raw = _p.get("loopback_map") or []
         return {int(p) for p in raw} if isinstance(raw, list) else set()
     except (TypeError, ValueError):
         return set()
 
 
-def port_upstream_host(port):
+def port_upstream_host(port, profile=None):
     """Per-port upstream address from port-profiles.yaml (default 127.0.0.1)."""
-    host = port_profile(port).get("host", "127.0.0.1")
+    _p = profile if isinstance(profile, dict) else port_profile(port)
+    host = _p.get("host", "127.0.0.1")
     if host is None or str(host).strip() == "":
         host = "127.0.0.1"
     return str(host).strip()
@@ -359,23 +419,25 @@ PROXY_IDENTITY = {"x-forwarded-for", "cf-connecting-ip", "x-real-ip",
                   "forwarded", "true-client-ip"}
 
 
-def port_is_loopback_source(port):
-    return str(port_profile(port).get("source", "")).strip().lower() == "loopback"
+def port_is_loopback_source(port, profile=None):
+    _p = profile if isinstance(profile, dict) else port_profile(port)
+    return str(_p.get("source", "")).strip().lower() == "loopback"
 
 
-def port_session(app, port):
+def port_session(app, port, profile=None):
     """Pooled client session for `port`. Profile `source: loopback` (M-379)
     connects from 127.0.0.1 so upstreams that fence on the peer address
     (e.g. @norman-else/dsh-claude `trustedRequest`) see a loopback peer even
     when they listen on a non-loopback bind (10.88.0.1). Loopback-only source:
     never changes who can reach the port from outside."""
-    if port_is_loopback_source(port):
+    if port_is_loopback_source(port, profile):
         return app["sess_lo"]
     return app["sess"]
 
-def port_auto_login(port):
+def port_auto_login(port, profile=None):
     """M-551: the email this port auto-logs-in as, or "" when unset."""
-    return str(port_profile(port).get("auto_login", "") or "").strip().lower()
+    _p = profile if isinstance(profile, dict) else port_profile(port)
+    return str(_p.get("auto_login", "") or "").strip().lower()
 
 
 def strip_spoofable_identity(headers):
@@ -703,9 +765,9 @@ def origin_host_allowed_public(origin):
     return _origin_host_allowed(origin)
 
 
-def origin_allowed(request, port):
+def origin_allowed(request, port, profile=None):
     """Validate the real Origin/Sec-Fetch-Site for state-changing requests."""
-    mode = port_origin_mode(port)
+    mode = port_origin_mode(port, profile) if profile is not None else port_origin_mode(port)
     real_origin = None
     try:
         real_origin = request.headers.get("Origin")
@@ -973,8 +1035,9 @@ def rewrite_root_base_href(html, port):
         html)
 
 
-def port_rewrite_base_href(port):
-    return str(port_profile(port).get("base_href", "")).strip().lower() == "rewrite"
+def port_rewrite_base_href(port, profile=None):
+    _p = profile if isinstance(profile, dict) else port_profile(port)
+    return str(_p.get("base_href", "")).strip().lower() == "rewrite"
 
 
 def rewrite_manifest_link(html, port):
@@ -1202,7 +1265,7 @@ async def gw(request):
         h2 = websocket_upstream_headers(hdr)
         try:
             async with sess.ws_connect(
-                    f"ws://{port_upstream_host(port)}:{port}{rest}", headers=h2,
+                    f"ws://{_host}:{port}{rest}", headers=h2,
                     protocols=wsd.ws_protocol and [wsd.ws_protocol] or (),
                     autoclose=False, autoping=False) as wsu:
                 async def a():
@@ -1334,6 +1397,20 @@ async def gw(request):
         return web.Response(status=502, text=f"upstream {port}: {e}")
 
 
+
+async def _allowlist_refresh_loop(app):
+    """Periodically refresh the allowlist cache without blocking the loop (M-845)."""
+    while True:
+        await _refresh_allowlist_async(app)
+        await asyncio.sleep(CACHE_SECONDS)
+
+
+def _schedule_allowlist_refresh(loop):
+    # Best-effort: if a refresh loop is running via init, do nothing; the
+    # loop will pick up the stale cache on its next tick. Kept for API compat.
+    return
+
+
 async def init(app):
     # M-341: explicit keep-alive pool. Default connector already reuses
     # connections, but the 100-connection / 30s-cleanup ceiling bounds
@@ -1350,9 +1427,17 @@ async def init(app):
                                        keepalive_timeout=30,
                                        local_addr=("127.0.0.1", 0)),
         timeout=aiohttp.ClientTimeout(total=None, sock_connect=5))
+    app["allowlist_refresh_task"] = asyncio.ensure_future(_allowlist_refresh_loop(app))
 
 
 async def close(app):
+    task = app.get("allowlist_refresh_task")
+    if task is not None:
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
     await app["sess"].close()
     await app["sess_lo"].close()
 
