@@ -241,3 +241,54 @@ def test_muximux_sync_native_mode():
     assert by_name["Bili"]["url"] == "https://bili.ddvnguyen.com/__bili/?embed=1"
     assert "Hidden" not in by_name
     assert by_name["Ports"]["url"] == "/ports/"
+
+
+@pytest.mark.parametrize("slug", ["portal", "portal2", "code", "multica", "server", "incus", "oauth", "duc-feed-backend", "chat", "atlas"])
+def test_reserved_slugs_rejected(slug):
+    with pytest.raises(serviceslib.ServiceError, match="reserved"):
+        serviceslib.validate_service({"slug": slug, "host": "192.168.7.99", "port": 8080})
+
+
+def test_services_api_rollback_on_caddy_failure():
+    from http.server import BaseHTTPRequestHandler
+
+    class FailingCaddyAdmin(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.send_response(500)
+            self.end_headers()
+
+    admin_srv = ThreadingHTTPServer(("127.0.0.1", 0), FailingCaddyAdmin)
+    admin_port = admin_srv.server_address[1]
+    threading.Thread(target=admin_srv.serve_forever, daemon=True).start()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        mod = _load_services_api(tmp, f"http://127.0.0.1:{admin_port}")
+        initial = [serviceslib.validate_service({"slug": "existing", "host": "127.0.0.1", "port": admin_port})]
+        serviceslib.save_services(mod.STORE_PATH, initial)
+        mod.apply_downstream(initial, reload_caddy_live=False)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.ServicesHandler)
+        api_port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            body = json.dumps({"slug": "new-app", "host": "127.0.0.1", "port": admin_port}).encode()
+            r = urllib.request.Request(
+                f"http://127.0.0.1:{api_port}/api/services",
+                data=body,
+                method="POST",
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {mod.TOKEN}"},
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(r, timeout=5)
+            assert exc.value.code == 502
+
+            saved = serviceslib.load_services(mod.STORE_PATH)
+            assert [s["slug"] for s in saved] == ["existing"]
+            assert "new-app.ddvnguyen.com" not in open(mod.SPLIT_DNS_PATH).read()
+            assert "new-app.ddvnguyen.com" not in open(mod.CADDY_JSON_PATH).read()
+        finally:
+            srv.shutdown()
+            admin_srv.shutdown()

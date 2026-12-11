@@ -192,6 +192,21 @@ class ServicesHandler(BaseHTTPRequestHandler):
                     return
         self._send(404, {"error": f"service '{slug}' not found"})
 
+    def _commit_update(self, previous: list[dict], updated: list[dict]) -> bool:
+        """Persist updated store, apply downstream, and roll back on failure."""
+        serviceslib.save_services(STORE_PATH, updated)
+        try:
+            apply_downstream(updated)
+        except serviceslib.ServiceError as exc:
+            serviceslib.save_services(STORE_PATH, previous)
+            try:
+                apply_downstream(previous, reload_caddy_live=False)
+            except serviceslib.ServiceError:
+                pass
+            self._send(502, {"error": str(exc)})
+            return False
+        return True
+
     def do_POST(self) -> None:
         if not self._authorized():
             return
@@ -213,12 +228,8 @@ class ServicesHandler(BaseHTTPRequestHandler):
                 self._send(409, {"error": f"service '{svc['slug']}' already exists"})
                 return
             updated = services + [svc]
-            try:
-                apply_downstream(updated)
-            except serviceslib.ServiceError as exc:
-                self._send(502, {"error": str(exc)})
+            if not self._commit_update(services, updated):
                 return
-            serviceslib.save_services(STORE_PATH, updated)
             _probes[svc["slug"]] = serviceslib.probe_service(svc) if svc["enabled"] else {"live": False, "latency_ms": None, "checked_at": None}
             self._send(201, _enrich_service(svc))
 
@@ -245,12 +256,8 @@ class ServicesHandler(BaseHTTPRequestHandler):
                 return
             updated = list(services)
             updated[idx] = svc
-            try:
-                apply_downstream(updated)
-            except serviceslib.ServiceError as exc:
-                self._send(502, {"error": str(exc)})
+            if not self._commit_update(services, updated):
                 return
-            serviceslib.save_services(STORE_PATH, updated)
             _probes[svc["slug"]] = serviceslib.probe_service(svc) if svc["enabled"] else {"live": False, "latency_ms": None, "checked_at": None}
             self._send(200, _enrich_service(svc))
 
@@ -267,12 +274,8 @@ class ServicesHandler(BaseHTTPRequestHandler):
             if len(updated) == len(services):
                 self._send(404, {"error": f"service '{slug}' not found"})
                 return
-            try:
-                apply_downstream(updated)
-            except serviceslib.ServiceError as exc:
-                self._send(502, {"error": str(exc)})
+            if not self._commit_update(services, updated):
                 return
-            serviceslib.save_services(STORE_PATH, updated)
             _probes.pop(slug, None)
             self._send(200, {"deleted": slug})
 
