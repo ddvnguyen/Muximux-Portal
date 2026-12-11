@@ -403,9 +403,132 @@ $("pdelete").onclick = async () => {
   }
 };
 
+/* -- native services (/api/services) ------------------------------------- */
+
+const svcTokenKey = "portal.services.token";
+
+function getSvcToken() {
+  const el = $("svc-token");
+  if (el && el.value.trim()) {
+    try { localStorage.setItem(svcTokenKey, el.value.trim()); } catch { /* ignore */ }
+    return el.value.trim();
+  }
+  try { return localStorage.getItem(svcTokenKey) || ""; } catch { return ""; }
+}
+
+function showSvcMsg(text, isErr) {
+  const el = $("svc-msg");
+  if (!el) return;
+  el.textContent = text || "";
+  el.classList.toggle("err", !!isErr);
+}
+
+function openAuthGatePopup(url) {
+  window.open(url, "portal-auth-gate", "noopener,width=920,height=720");
+}
+
+async function loadNativeServices() {
+  const tbody = $("svc-rows");
+  if (!tbody) return;
+  let services = [];
+  try {
+    const res = await fetch("/api/services", { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    services = (await res.json()).services || [];
+  } catch {
+    tbody.innerHTML = "<tr><td colspan='5'>/api/services unavailable</td></tr>";
+    return;
+  }
+  tbody.textContent = "";
+  if (!services.length) {
+    tbody.innerHTML = "<tr><td colspan='5'>No native services registered yet.</td></tr>";
+    return;
+  }
+  for (const s of services) {
+    const tr = document.createElement("tr");
+    const tdName = document.createElement("td");
+    tdName.textContent = `${s.title || s.name} (${s.group || "Apps"})`;
+    const tdUrl = document.createElement("td");
+    const link = document.createElement("a");
+    link.href = s.url;
+    link.target = "_blank";
+    link.rel = "noopener";
+    link.textContent = s.url;
+    tdUrl.append(link);
+    const tdUp = document.createElement("td");
+    tdUp.textContent = `${s.scheme}://${s.host}:${s.port}`;
+    const tdHealth = document.createElement("td");
+    const dot = document.createElement("span");
+    dot.className = s.live ? "st-live" : "st-down";
+    dot.textContent = s.live ? `● live (${s.latency_ms ?? "?"} ms)` : "○ down";
+    tdHealth.append(dot);
+    const tdAct = document.createElement("td");
+    const gateBtn = document.createElement("button");
+    gateBtn.type = "button";
+    gateBtn.textContent = "Auth Gate";
+    gateBtn.onclick = () => openAuthGatePopup(s.url);
+    const rmBtn = document.createElement("button");
+    rmBtn.type = "button";
+    rmBtn.textContent = "Remove";
+    rmBtn.onclick = async () => {
+      const tok = getSvcToken();
+      if (!tok) { showSvcMsg("Enter bearer token first.", true); return; }
+      const r = await fetch(`/api/services/${encodeURIComponent(s.slug)}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) { showSvcMsg(`Remove failed: ${data.error || r.status}`, true); return; }
+      showSvcMsg(`Removed ${s.slug}.`);
+      loadNativeServices();
+    };
+    tdAct.append(gateBtn, " ", rmBtn);
+    tr.append(tdName, tdUrl, tdUp, tdHealth, tdAct);
+    tbody.append(tr);
+  }
+}
+
+if ($("svc-token")) {
+  try { $("svc-token").value = localStorage.getItem(svcTokenKey) || ""; } catch { /* ignore */ }
+}
+if ($("svc-auth-gate")) {
+  $("svc-auth-gate").onclick = () => {
+    const first = document.querySelector("#svc-rows a[href]");
+    openAuthGatePopup(first ? first.href : `${location.protocol}//portal.ddvnguyen.com/`);
+  };
+}
+if ($("svc-add")) {
+  $("svc-add").onclick = async () => {
+    const tok = getSvcToken();
+    if (!tok) { showSvcMsg("Enter bearer token first.", true); return; }
+    const payload = {
+      slug: $("svc-slug").value.trim().toLowerCase(),
+      title: $("svc-title").value.trim(),
+      group: $("svc-group").value.trim() || "Apps",
+      host: $("svc-host").value.trim(),
+      port: Number($("svc-port").value),
+      scheme: $("svc-scheme").value,
+      path: $("svc-path").value.trim() || "/",
+    };
+    const r = await fetch("/api/services", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+      body: JSON.stringify(payload),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) { showSvcMsg(`Add failed: ${data.error || r.status}`, true); return; }
+    showSvcMsg(`Added ${data.slug} -> ${data.url}`);
+    $("svc-slug").value = "";
+    $("svc-title").value = "";
+    $("svc-port").value = "";
+    loadNativeServices();
+  };
+}
+
 /* -- boot ------------------------------------------------------------------ */
 
 (async function boot() {
+  loadNativeServices();
   await probeTailnet();
   await loadTable();
   const parsed = parseHash();

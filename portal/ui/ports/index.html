@@ -47,6 +47,27 @@ try {
   <p id="msg" class="msg" role="status"></p>
 </header>
 <main class="stage">
+  <section id="native-services" class="prof" style="margin-bottom:1.25rem">
+    <h2>Native Services (<code>*.ddvnguyen.com</code>)</h2>
+    <p class="sub">Direct native-origin tabs backed by <code>/api/services</code>. Off-tailnet iframes share one <code>*.ddvnguyen.com</code> Google SSO session; use <strong>Auth Gate</strong> once if an iframe prompts to sign in.</p>
+    <div style="display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:.5rem 0">
+      <input id="svc-token" type="password" placeholder="Bearer token (.services.token)" style="min-width:14rem">
+      <input id="svc-slug" type="text" placeholder="slug (e.g. dsh-x)" style="width:9rem">
+      <input id="svc-title" type="text" placeholder="Title" style="width:9rem">
+      <input id="svc-group" type="text" placeholder="Group" value="Apps" style="width:7rem">
+      <input id="svc-host" type="text" placeholder="Host" value="192.168.7.99" style="width:9rem">
+      <input id="svc-port" type="number" placeholder="Port" min="1" max="65535" style="width:6rem">
+      <select id="svc-scheme"><option value="http">http</option><option value="https">https</option></select>
+      <input id="svc-path" type="text" placeholder="/" value="/" style="width:6rem">
+      <button id="svc-add" type="button" class="primary">Add Service</button>
+      <button id="svc-auth-gate" type="button" title="Open a service origin in a popup to mint the *.ddvnguyen.com CF Access cookie">Auth Gate</button>
+    </div>
+    <p id="svc-msg" class="msg" role="status"></p>
+    <table aria-label="native services" style="margin-top:.5rem">
+      <thead><tr><th>Service</th><th>Origin</th><th>Upstream</th><th>Health</th><th>Actions</th></tr></thead>
+      <tbody id="svc-rows"><tr><td colspan="5">loading…</td></tr></tbody>
+    </table>
+  </section>
   <table id="ports" aria-label="local ports">
     <thead><tr>
       <th>App</th><th>Port</th><th>Status</th><th>Opens via</th>
