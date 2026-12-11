@@ -1,0 +1,294 @@
+"""Unit and integration tests for serviceslib and services-api (M-839)."""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import socket
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+
+import pytest
+
+PORTAL_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(PORTAL_DIR, "lib"))
+import serviceslib  # noqa: E402
+
+
+def _load_services_api(tmp_dir: str, caddy_admin_url: str):
+    os.environ["PORTAL_CONFIG_DIR"] = tmp_dir
+    os.environ["SERVICES_STORE_PATH"] = os.path.join(tmp_dir, "services.json")
+    os.environ["SERVICES_TOKEN_FILE"] = os.path.join(tmp_dir, ".services.token")
+    os.environ["SERVICES_CADDY_JSON"] = os.path.join(tmp_dir, "caddy.json")
+    os.environ["SERVICES_SPLIT_DNS_PATH"] = os.path.join(tmp_dir, "split-dns.hosts")
+    os.environ["CF_DNS_TOKEN_FILE"] = os.path.join(tmp_dir, ".cf-dns-token")
+    os.environ["CADDY_ADMIN_URL"] = caddy_admin_url
+    path = os.path.join(PORTAL_DIR, "bin", "services-api")
+    loader = importlib.machinery.SourceFileLoader("services_api_mod", path)
+    spec = importlib.util.spec_from_loader("services_api_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def test_caddy_json_generation_allowlist_and_headers():
+    services = [
+        serviceslib.validate_service({
+            "slug": "cockpit",
+            "host": "192.168.7.99",
+            "port": 9090,
+            "scheme": "https",
+            "tls_insecure_skip_verify": True,
+            "host_header": "localhost:9090",
+        }),
+        serviceslib.validate_service({
+            "slug": "disabled-svc",
+            "host": "192.168.7.99",
+            "port": 8080,
+            "enabled": False,
+        }),
+    ]
+    cfg = serviceslib.build_caddy_config(services, cloudflare_dns_token_present=True)
+    assert cfg["admin"]["listen"] == "127.0.0.1:2019"
+
+    tls_policies = cfg["apps"]["tls"]["automation"]["policies"]
+    assert tls_policies[0]["subjects"] == ["*.ddvnguyen.com"]
+    assert tls_policies[0]["issuers"][0]["challenges"]["dns"]["provider"]["name"] == "cloudflare"
+
+    routes = cfg["apps"]["http"]["servers"]["portal_http"]["routes"]
+    # First route: portal hosts, second: cockpit, last: 404 catch-all
+    hosts = [r.get("match", [{}])[0].get("host") for r in routes if r.get("match")]
+    assert ["portal.ddvnguyen.com", "portal2.ddvnguyen.com"] in hosts
+    assert ["cockpit.ddvnguyen.com"] in hosts
+    assert ["disabled-svc.ddvnguyen.com"] not in hosts
+
+    cockpit_route = next(r for r in routes if r.get("match", [{}])[0].get("host") == ["cockpit.ddvnguyen.com"])
+    rp = cockpit_route["handle"][0]
+    assert rp["upstreams"] == [{"dial": "192.168.7.99:9090"}]
+    assert rp["transport"]["tls"]["insecure_skip_verify"] is True
+    assert rp["headers"]["request"]["set"]["Host"] == ["localhost:9090"]
+    assert "X-Frame-Options" in rp["headers"]["response"]["delete"]
+    assert "https://portal.ddvnguyen.com" in rp["headers"]["response"]["set"]["Content-Security-Policy"][0]
+    assert "https://code.ddvnguyen.com" in rp["headers"]["response"]["set"]["Content-Security-Policy"][0]
+
+    catch_all = routes[-1]
+    assert "match" not in catch_all
+    assert catch_all["handle"][0]["handler"] == "static_response"
+    assert catch_all["handle"][0]["status_code"] == 404
+
+
+def test_split_dns_hosts_sync():
+    services = [
+        serviceslib.validate_service({"slug": "dsh-x", "host": "192.168.7.99", "port": 3181}),
+        serviceslib.validate_service({"slug": "off", "host": "192.168.7.99", "port": 9999, "enabled": False}),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        hosts_path = os.path.join(tmp, "split-dns.hosts")
+        serviceslib.sync_split_dns_hosts(hosts_path, services)
+        content = open(hosts_path).read()
+    assert "100.108.233.103 portal.ddvnguyen.com" in content
+    assert "100.108.233.103 dsh-x.ddvnguyen.com" in content
+    assert "off.ddvnguyen.com" not in content
+
+
+def test_probe_service_live_and_dead():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        res = serviceslib.probe_service({"host": "127.0.0.1", "port": port}, timeout=1.0)
+        assert res["live"] is True
+        assert isinstance(res["latency_ms"], float)
+        assert res["checked_at"] is not None
+
+    dead_res = serviceslib.probe_service({"host": "127.0.0.1", "port": 1}, timeout=0.5)
+    assert dead_res["live"] is False
+
+
+def test_services_api_crud_and_auth():
+    from http.server import BaseHTTPRequestHandler
+
+    reloaded_configs = []
+
+    class FakeCaddyAdmin(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode())
+            reloaded_configs.append(body)
+            self.send_response(200)
+            self.end_headers()
+
+    admin_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeCaddyAdmin)
+    admin_port = admin_srv.server_address[1]
+    threading.Thread(target=admin_srv.serve_forever, daemon=True).start()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        mod = _load_services_api(tmp, f"http://127.0.0.1:{admin_port}")
+        serviceslib.save_services(mod.STORE_PATH, [])
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.ServicesHandler)
+        api_port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{api_port}"
+        token = mod.TOKEN
+
+        def req(method, path, body=None, use_auth=True):
+            headers = {"Content-Type": "application/json"}
+            if use_auth:
+                headers["Authorization"] = f"Bearer {token}"
+            data = None if body is None else json.dumps(body).encode()
+            r = urllib.request.Request(base + path, data=data, method=method, headers=headers)
+            try:
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read().decode())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read().decode())
+
+        try:
+            # Unauthorized POST fails with 401
+            code, _ = req("POST", "/api/services", {"slug": "app1", "host": "127.0.0.1", "port": admin_port}, use_auth=False)
+            assert code == 401
+
+            # Create
+            code, created = req("POST", "/api/services", {
+                "slug": "app1",
+                "title": "App 1",
+                "host": "127.0.0.1",
+                "port": admin_port,
+            })
+            assert code == 201
+            assert created["live"] is True
+            assert created["url"] == "https://app1.ddvnguyen.com/"
+            assert len(reloaded_configs) == 1
+
+            # Duplicate returns 409
+            code, _ = req("POST", "/api/services", {"slug": "app1", "host": "127.0.0.1", "port": admin_port})
+            assert code == 409
+
+            # List returns app1
+            code, listed = req("GET", "/api/services", use_auth=False)
+            assert code == 200
+            assert len(listed["services"]) == 1
+            assert listed["services"][0]["slug"] == "app1"
+
+            # Update
+            code, updated = req("PUT", "/api/services/app1", {
+                "title": "App 1 Updated",
+                "host": "127.0.0.1",
+                "port": admin_port,
+            })
+            assert code == 200
+            assert updated["title"] == "App 1 Updated"
+            assert os.path.exists(mod.STORE_PATH + ".bak")
+
+            # Split-DNS hosts synced
+            assert "100.108.233.103 app1.ddvnguyen.com" in open(mod.SPLIT_DNS_PATH).read()
+
+            # Delete
+            code, deleted = req("DELETE", "/api/services/app1")
+            assert code == 200
+            assert deleted["deleted"] == "app1"
+            assert "app1.ddvnguyen.com" not in open(mod.SPLIT_DNS_PATH).read()
+        finally:
+            srv.shutdown()
+            admin_srv.shutdown()
+
+
+def test_muximux_sync_native_mode():
+    from http.server import BaseHTTPRequestHandler
+
+    class FakeServicesAPI(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            payload = json.dumps({
+                "services": [
+                    {"slug": "dsh-x", "title": "DSH-X", "group": "DSH", "path": "/", "enabled": True},
+                    {"slug": "bili", "title": "Bili", "group": "DSH", "path": "/__bili/?embed=1", "enabled": True},
+                    {"slug": "hidden", "title": "Hidden", "group": "DSH", "path": "/", "enabled": False},
+                ]
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeServicesAPI)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        sync_path = os.path.join(PORTAL_DIR, "bin", "portal-muximux-sync")
+        loader = importlib.machinery.SourceFileLoader("portal_muximux_sync_mod", sync_path)
+        spec = importlib.util.spec_from_loader("portal_muximux_sync_mod", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        apps = mod.desired_native(services_api=f"http://127.0.0.1:{port}", base_domain="ddvnguyen.com")
+    finally:
+        srv.shutdown()
+
+    by_name = {a["name"]: a for a in apps}
+    assert by_name["DSH-X"]["url"] == "https://dsh-x.ddvnguyen.com/"
+    assert by_name["DSH-X"]["proxy"] is False
+    assert by_name["DSH-X"]["open_mode"] == "iframe"
+    assert by_name["Bili"]["url"] == "https://bili.ddvnguyen.com/__bili/?embed=1"
+    assert "Hidden" not in by_name
+    assert by_name["Ports"]["url"] == "/ports/"
+
+
+@pytest.mark.parametrize("slug", ["portal", "portal2", "code", "multica", "server", "incus", "oauth", "duc-feed-backend", "chat", "atlas"])
+def test_reserved_slugs_rejected(slug):
+    with pytest.raises(serviceslib.ServiceError, match="reserved"):
+        serviceslib.validate_service({"slug": slug, "host": "192.168.7.99", "port": 8080})
+
+
+def test_services_api_rollback_on_caddy_failure():
+    from http.server import BaseHTTPRequestHandler
+
+    class FailingCaddyAdmin(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.send_response(500)
+            self.end_headers()
+
+    admin_srv = ThreadingHTTPServer(("127.0.0.1", 0), FailingCaddyAdmin)
+    admin_port = admin_srv.server_address[1]
+    threading.Thread(target=admin_srv.serve_forever, daemon=True).start()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        mod = _load_services_api(tmp, f"http://127.0.0.1:{admin_port}")
+        initial = [serviceslib.validate_service({"slug": "existing", "host": "127.0.0.1", "port": admin_port})]
+        serviceslib.save_services(mod.STORE_PATH, initial)
+        mod.apply_downstream(initial, reload_caddy_live=False)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.ServicesHandler)
+        api_port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            body = json.dumps({"slug": "new-app", "host": "127.0.0.1", "port": admin_port}).encode()
+            r = urllib.request.Request(
+                f"http://127.0.0.1:{api_port}/api/services",
+                data=body,
+                method="POST",
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {mod.TOKEN}"},
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(r, timeout=5)
+            assert exc.value.code == 502
+
+            saved = serviceslib.load_services(mod.STORE_PATH)
+            assert [s["slug"] for s in saved] == ["existing"]
+            assert "new-app.ddvnguyen.com" not in open(mod.SPLIT_DNS_PATH).read()
+            assert "new-app.ddvnguyen.com" not in open(mod.CADDY_JSON_PATH).read()
+        finally:
+            srv.shutdown()
+            admin_srv.shutdown()

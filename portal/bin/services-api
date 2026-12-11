@@ -1,0 +1,302 @@
+#!/usr/bin/python3 -I
+"""services-api — shared /api/services registry, health prober, Caddy reloader & Split-DNS sync.
+
+Listens on 127.0.0.1:3742.
+  GET    /api/services          list services with live, latency_ms, checked_at
+  GET    /api/services/:slug    get single service with live status
+  POST   /api/services          register a new service (Bearer token required)
+  PUT    /api/services/:slug    update an existing service (Bearer token required)
+  DELETE /api/services/:slug    remove a service (Bearer token required)
+"""
+
+import hmac
+import json
+import os
+import secrets
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote, urlparse
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import serviceslib  # noqa: E402
+
+HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+CONFIG_DIR = os.environ.get("PORTAL_CONFIG_DIR") or HERE
+STORE_PATH = os.environ.get("SERVICES_STORE_PATH") or os.path.join(CONFIG_DIR, "services.json")
+TOKEN_PATH = os.environ.get("SERVICES_TOKEN_FILE") or os.path.join(CONFIG_DIR, ".services.token")
+CADDY_JSON_PATH = os.environ.get("SERVICES_CADDY_JSON") or os.path.join(CONFIG_DIR, "caddy.json")
+SPLIT_DNS_PATH = os.environ.get("SERVICES_SPLIT_DNS_PATH") or os.path.join(CONFIG_DIR, "split-dns.hosts")
+CF_DNS_TOKEN_FILE = os.environ.get("CF_DNS_TOKEN_FILE") or os.path.join(CONFIG_DIR, ".cf-dns-token")
+BASE_DOMAIN = os.environ.get("PORTAL_BASE_DOMAIN") or serviceslib.DEFAULT_BASE_DOMAIN
+TAILNET_IP = os.environ.get("PORTAL_TAILNET_IP") or serviceslib.DEFAULT_TAILNET_IP
+CADDY_ADMIN_URL = os.environ.get("CADDY_ADMIN_URL") or f"http://{serviceslib.DEFAULT_CADDY_ADMIN}"
+LISTEN_HOST = os.environ.get("SERVICES_API_HOST", "127.0.0.1")
+LISTEN_PORT = int(os.environ.get("SERVICES_API_PORT", "3742"))
+PROBE_INTERVAL = float(os.environ.get("SERVICES_PROBE_INTERVAL", "10"))
+MAX_BODY = 64 * 1024
+
+_lock = threading.Lock()
+_probes: dict[str, dict] = {}
+
+
+def ensure_token(path: str = TOKEN_PATH) -> str:
+    """Read or create the 0600 bearer token file."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            token = f.read().strip()
+        os.chmod(path, 0o600)
+    except FileNotFoundError:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        token = secrets.token_hex(32)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(token + "\n")
+    if not token:
+        raise SystemExit(f"services-api: empty token file {path}")
+    return token
+
+
+def _cf_token_present() -> bool:
+    if os.environ.get("CLOUDFLARE_API_TOKEN", "").strip():
+        return True
+    try:
+        return os.path.exists(CF_DNS_TOKEN_FILE) and os.path.getsize(CF_DNS_TOKEN_FILE) > 0
+    except OSError:
+        return False
+
+
+def _trigger_muximux_sync() -> None:
+    if os.environ.get("SERVICES_SYNC_MUXIMUX") != "1":
+        return
+    sync_bin = os.path.join(HERE, "bin", "portal-muximux-sync")
+    if os.path.exists(sync_bin):
+        threading.Thread(
+            target=lambda: subprocess.run([sync_bin, "--mode", "native"], check=False),
+            daemon=True,
+        ).start()
+
+
+def apply_downstream(services: list[dict], *, reload_caddy_live: bool = True) -> None:
+    """Persist Caddy JSON + Split-DNS hosts and reload Caddy."""
+    cfg = serviceslib.build_caddy_config(
+        services,
+        base_domain=BASE_DOMAIN,
+        cloudflare_dns_token_present=_cf_token_present(),
+    )
+    serviceslib.atomic_write_text(CADDY_JSON_PATH, json.dumps(cfg, indent=2) + "\n", mode=0o644)
+    serviceslib.sync_split_dns_hosts(SPLIT_DNS_PATH, services, base_domain=BASE_DOMAIN, tailnet_ip=TAILNET_IP)
+    subprocess.run(["pkill", "-HUP", "dnsmasq"], check=False)
+    if reload_caddy_live:
+        serviceslib.reload_caddy(cfg, admin_url=CADDY_ADMIN_URL)
+    _trigger_muximux_sync()
+
+
+def _enrich_service(svc: dict) -> dict:
+    out = dict(svc)
+    probe = _probes.get(svc["slug"]) or {"live": False, "latency_ms": None, "checked_at": None}
+    out.update(probe)
+    out["url"] = f"https://{svc['slug']}.{BASE_DOMAIN}{svc.get('path') or '/'}"
+    return out
+
+
+def _probe_all_once() -> None:
+    try:
+        with _lock:
+            services = serviceslib.load_services(STORE_PATH)
+    except serviceslib.ServiceError:
+        return
+    results: dict[str, dict] = {}
+    for svc in services:
+        if svc.get("enabled", True):
+            results[svc["slug"]] = serviceslib.probe_service(svc)
+        else:
+            results[svc["slug"]] = {"live": False, "latency_ms": None, "checked_at": None}
+    with _lock:
+        _probes.clear()
+        _probes.update(results)
+
+
+def _prober_loop(stop_event: threading.Event) -> None:
+    while not stop_event.is_set():
+        _probe_all_once()
+        stop_event.wait(PROBE_INTERVAL)
+
+
+class ServicesHandler(BaseHTTPRequestHandler):
+    server_version = "services-api/1.0"
+
+    def log_message(self, format, *args):
+        sys.stderr.write(f"services-api: {format % args}\n")
+
+    def _send(self, code: int, obj: dict | list) -> None:
+        payload = (json.dumps(obj, indent=2) + "\n").encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _authorized(self) -> bool:
+        auth = self.headers.get("Authorization") or ""
+        if not auth.startswith("Bearer "):
+            self._send(401, {"error": "bearer token required"})
+            return False
+        supplied = auth[7:].strip()
+        if not supplied or not hmac.compare_digest(supplied, TOKEN):
+            self._send(401, {"error": "invalid bearer token"})
+            return False
+        return True
+
+    def _read_json(self) -> dict | None:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._send(400, {"error": "invalid Content-Length"})
+            return None
+        if length <= 0 or length > MAX_BODY:
+            self._send(400, {"error": "JSON body required"})
+            return None
+        try:
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+        except ValueError:
+            self._send(400, {"error": "invalid JSON"})
+            return None
+
+    def _parse_slug(self) -> tuple[str | None, bool]:
+        path = urlparse(self.path).path.rstrip("/")
+        if path == "/api/services":
+            return None, True
+        if path.startswith("/api/services/"):
+            slug = unquote(path[len("/api/services/"):])
+            if slug and "/" not in slug:
+                return slug.lower(), True
+        return None, False
+
+    def do_GET(self) -> None:
+        slug, ok = self._parse_slug()
+        if not ok:
+            self._send(404, {"error": "not found"})
+            return
+        with _lock:
+            services = serviceslib.load_services(STORE_PATH)
+            if slug is None:
+                self._send(200, {"services": [_enrich_service(s) for s in services]})
+                return
+            for s in services:
+                if s["slug"] == slug:
+                    self._send(200, _enrich_service(s))
+                    return
+        self._send(404, {"error": f"service '{slug}' not found"})
+
+    def _commit_update(self, previous: list[dict], updated: list[dict]) -> bool:
+        """Persist updated store, apply downstream, and roll back on failure."""
+        serviceslib.save_services(STORE_PATH, updated)
+        try:
+            apply_downstream(updated)
+        except serviceslib.ServiceError as exc:
+            serviceslib.save_services(STORE_PATH, previous)
+            try:
+                apply_downstream(previous, reload_caddy_live=False)
+            except serviceslib.ServiceError:
+                pass
+            self._send(502, {"error": str(exc)})
+            return False
+        return True
+
+    def do_POST(self) -> None:
+        if not self._authorized():
+            return
+        slug, ok = self._parse_slug()
+        if not ok or slug is not None:
+            self._send(404, {"error": "POST expects /api/services"})
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        try:
+            svc = serviceslib.validate_service(body, require_slug=True)
+        except serviceslib.ServiceError as exc:
+            self._send(400, {"error": str(exc)})
+            return
+        with _lock:
+            services = serviceslib.load_services(STORE_PATH)
+            if any(s["slug"] == svc["slug"] for s in services):
+                self._send(409, {"error": f"service '{svc['slug']}' already exists"})
+                return
+            updated = services + [svc]
+            if not self._commit_update(services, updated):
+                return
+            _probes[svc["slug"]] = serviceslib.probe_service(svc) if svc["enabled"] else {"live": False, "latency_ms": None, "checked_at": None}
+            self._send(201, _enrich_service(svc))
+
+    def do_PUT(self) -> None:
+        if not self._authorized():
+            return
+        slug, ok = self._parse_slug()
+        if not ok or not slug:
+            self._send(404, {"error": "PUT expects /api/services/:slug"})
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        try:
+            svc = serviceslib.validate_service(body, require_slug=False, existing_slug=slug)
+        except serviceslib.ServiceError as exc:
+            self._send(400, {"error": str(exc)})
+            return
+        with _lock:
+            services = serviceslib.load_services(STORE_PATH)
+            idx = next((i for i, s in enumerate(services) if s["slug"] == slug), None)
+            if idx is None:
+                self._send(404, {"error": f"service '{slug}' not found"})
+                return
+            updated = list(services)
+            updated[idx] = svc
+            if not self._commit_update(services, updated):
+                return
+            _probes[svc["slug"]] = serviceslib.probe_service(svc) if svc["enabled"] else {"live": False, "latency_ms": None, "checked_at": None}
+            self._send(200, _enrich_service(svc))
+
+    def do_DELETE(self) -> None:
+        if not self._authorized():
+            return
+        slug, ok = self._parse_slug()
+        if not ok or not slug:
+            self._send(404, {"error": "DELETE expects /api/services/:slug"})
+            return
+        with _lock:
+            services = serviceslib.load_services(STORE_PATH)
+            updated = [s for s in services if s["slug"] != slug]
+            if len(updated) == len(services):
+                self._send(404, {"error": f"service '{slug}' not found"})
+                return
+            if not self._commit_update(services, updated):
+                return
+            _probes.pop(slug, None)
+            self._send(200, {"deleted": slug})
+
+
+TOKEN = ensure_token()
+
+
+def main() -> None:
+    if not os.path.exists(STORE_PATH):
+        serviceslib.save_services(STORE_PATH, [])
+    _probe_all_once()
+    stop_event = threading.Event()
+    t = threading.Thread(target=_prober_loop, args=(stop_event,), daemon=True)
+    t.start()
+    srv = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), ServicesHandler)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        stop_event.set()
+        srv.shutdown()
+
+
+if __name__ == "__main__":
+    main()

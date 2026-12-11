@@ -15,6 +15,8 @@ CONFIG_DIR = os.environ.get("PORTAL_CONFIG_DIR") or HERE
 TS_HOST = os.environ.get("PORTAL_TAILNET_HOST", "tailnet-host.example.ts.net")
 LEASE_PREFIX = "Lease :"   # apps owned by bin/lease-api (M-249), never hand-edited
 LEASE_API = "http://127.0.0.1:3726"
+SERVICES_API = os.environ.get("SERVICES_API_URL", "http://127.0.0.1:3742")
+BASE_DOMAIN = os.environ.get("PORTAL_BASE_DOMAIN", "ddvnguyen.com")
 GW_LOCAL = "http://127.0.0.1:3738"  # M-357: favicon refresh target
 GROUP = {"dsh": "DSH", "moct": "MOCT", "multica": "Multica", "mmx": "MMX", "agents": "Agents",
          "freebuff": "Freebuff", "hydra": "Hydra", "system": "System", "omnilogue": "Agents"}
@@ -92,7 +94,42 @@ def host_of(p):
     b = str(p.get("bind") or "")
     return b if b and b not in ("*", "0.0.0.0", "::", "127.0.0.1", "localhost") else "127.0.0.1"
 
+def desired_native(services_api=SERVICES_API, base_domain=BASE_DOMAIN):
+    """Build Muximux tab definitions from GET /api/services (native-origin URLs)."""
+    data = api(services_api, "GET", "/api/services") or {}
+    apps, seen = [], set()
+    for svc in data.get("services", []):
+        if not svc.get("enabled", True):
+            continue
+        slug = svc["slug"]
+        name = svc.get("title") or svc.get("name") or slug
+        if name in seen:
+            continue
+        seen.add(name)
+        path = svc.get("path") or "/"
+        if not path.startswith("/"):
+            path = "/" + path
+        origin = f"https://{slug}.{base_domain}"
+        icon = svc.get("icon") or {"type": "url", "url": f"{origin}/favicon.ico"}
+        apps.append({
+            "name": name,
+            "url": f"{origin}{path}",
+            "group": svc.get("group") or "Apps",
+            "enabled": True,
+            "open_mode": "iframe",
+            "proxy": False,
+            "icon": icon,
+            "allow_deep_links": True,
+        })
+    if "Ports" not in seen:
+        apps.append({"name": "Ports", "url": "/ports/", "group": "System", "enabled": True,
+                     "open_mode": "iframe", "proxy": False, "proxy_skip_tls_verify": True})
+    return apps
+
+
 def desired(mode):
+    if mode == "native":
+        return desired_native()
     ports = json.loads(subprocess.check_output([os.path.join(HERE, "bin", "ports"), "list", "--json"]))
     apps, seen = [], set()
     pf = os.path.join(CONFIG_DIR, "public-hosts.json")
@@ -157,7 +194,7 @@ def lease_names():
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--base", default="http://127.0.0.1:45001")
-    ap.add_argument("--mode", choices=["proxy", "tailnet"], default="proxy"); ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--mode", choices=["native", "proxy", "tailnet"], default="proxy"); ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     want = {x["name"]: x for x in desired(a.mode)}
     have = {x["name"]: x for x in (api(a.base, "GET", "/api/apps") or [])}
