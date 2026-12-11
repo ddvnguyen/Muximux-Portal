@@ -304,16 +304,42 @@ def _service_reverse_proxy_route(svc: dict, base_domain: str) -> dict:
     }
 
 
+def normalize_host(value: str) -> str:
+    """Reduce a URL or host string to a bare lowercase hostname (no scheme, port or path)."""
+    host = (value or "").strip()
+    if not host:
+        return ""
+    if "://" in host:
+        host = host.split("://", 1)[1]
+    host = host.split("/", 1)[0]
+    if host.startswith("["):  # bracketed IPv6, keep the brackets off
+        host = host.strip("[]")
+    elif host.count(":") == 1:
+        host = host.split(":", 1)[0]
+    return host.strip().lower()
+
+
 def _portal_host_routes(
     base_domain: str,
     *,
+    tailnet_hosts: tuple[str, ...] | list[str] = (),
     services_api_addr: str = DEFAULT_SERVICES_API_ADDR,
     front_addr: str = "127.0.0.1:3736",
     gw_addr: str = "127.0.0.1:3738",
     lease_addr: str = "127.0.0.1:3726",
 ) -> list[dict]:
-    """Build Caddy routes for portal.<domain> and portal2.<domain>."""
+    """Build Caddy routes for portal.<domain>, portal2.<domain> and the tailnet host.
+
+    The tailnet host matters for the M-323 fast path: the browser probes
+    ``https://<tailnet_host>/pgw-ping`` from the public portal page. Without a
+    vhost here Caddy answers 404 "not registered", the probe fails, and every
+    browser silently stays on the Cloudflare path.
+    """
     portal_hosts = [f"portal.{base_domain}", f"portal2.{base_domain}"]
+    for host in tailnet_hosts:
+        bare = normalize_host(host)
+        if bare and bare not in portal_hosts:
+            portal_hosts.append(bare)
     subroutes = [
         {
             "match": [{"path": ["/api/services", "/api/services/*"]}],
@@ -401,10 +427,17 @@ def build_caddy_config(
     admin_listen: str = DEFAULT_CADDY_ADMIN,
     services_api_addr: str = DEFAULT_SERVICES_API_ADDR,
     cloudflare_dns_token_present: bool = False,
+    tailnet_hosts: tuple[str, ...] | list[str] = (),
 ) -> dict:
     """Build complete Caddy v2 JSON config for allowlist-only wildcard + portal hosts."""
     routes: list[dict] = []
-    routes.extend(_portal_host_routes(base_domain, services_api_addr=services_api_addr))
+    routes.extend(
+        _portal_host_routes(
+            base_domain,
+            tailnet_hosts=tailnet_hosts,
+            services_api_addr=services_api_addr,
+        )
+    )
     for svc in services:
         if svc.get("enabled", True):
             routes.append(_service_reverse_proxy_route(svc, base_domain))

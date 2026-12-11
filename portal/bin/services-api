@@ -28,6 +28,7 @@ CONFIG_DIR = os.environ.get("PORTAL_CONFIG_DIR") or HERE
 STORE_PATH = os.environ.get("SERVICES_STORE_PATH") or os.path.join(CONFIG_DIR, "services.json")
 TOKEN_PATH = os.environ.get("SERVICES_TOKEN_FILE") or os.path.join(CONFIG_DIR, ".services.token")
 CADDY_JSON_PATH = os.environ.get("SERVICES_CADDY_JSON") or os.path.join(CONFIG_DIR, "caddy.json")
+GATEWAY_APPS_PATH = os.environ.get("GATEWAY_APPS_PATH") or os.path.join(CONFIG_DIR, "gateway-apps.json")
 SPLIT_DNS_PATH = os.environ.get("SERVICES_SPLIT_DNS_PATH") or os.path.join(CONFIG_DIR, "split-dns.hosts")
 CF_DNS_TOKEN_FILE = os.environ.get("CF_DNS_TOKEN_FILE") or os.path.join(CONFIG_DIR, ".cf-dns-token")
 BASE_DOMAIN = os.environ.get("PORTAL_BASE_DOMAIN") or serviceslib.DEFAULT_BASE_DOMAIN
@@ -79,12 +80,37 @@ def _trigger_muximux_sync() -> None:
         ).start()
 
 
+def _tailnet_hosts() -> list[str]:
+    """Tailnet hostnames the portal must answer on, from gateway-apps.json.
+
+    Re-read on every regeneration: a value written after services-api started
+    must still reach the next caddy.json, otherwise the tailnet fast path
+    silently dies at the next service change.
+    """
+    try:
+        with open(GATEWAY_APPS_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    hosts: list[str] = []
+    for key in ("tailnet_host", "public_host"):
+        value = data.get(key)
+        if isinstance(value, str):
+            host = serviceslib.normalize_host(value)
+            if host and host not in hosts:
+                hosts.append(host)
+    return hosts
+
+
 def apply_downstream(services: list[dict], *, reload_caddy_live: bool = True) -> None:
     """Persist Caddy JSON + Split-DNS hosts and reload Caddy."""
     cfg = serviceslib.build_caddy_config(
         services,
         base_domain=BASE_DOMAIN,
         cloudflare_dns_token_present=_cf_token_present(),
+        tailnet_hosts=_tailnet_hosts(),
     )
     serviceslib.atomic_write_text(CADDY_JSON_PATH, json.dumps(cfg, indent=2) + "\n", mode=0o644)
     serviceslib.sync_split_dns_hosts(SPLIT_DNS_PATH, services, base_domain=BASE_DOMAIN, tailnet_ip=TAILNET_IP)
@@ -287,6 +313,15 @@ def main() -> None:
     if not os.path.exists(STORE_PATH):
         serviceslib.save_services(STORE_PATH, [])
     _probe_all_once()
+    # Reconcile caddy.json on every start: a restart must not leave the live
+    # config from an older generator (that is how the tailnet vhost went
+    # missing for days while gateway-apps.json still named it).
+    try:
+        with _lock:
+            services = serviceslib.load_services(STORE_PATH)
+        apply_downstream(services)
+    except Exception as exc:  # noqa: BLE001 - startup must not depend on Caddy
+        print(f"services-api: startup reconcile failed: {exc}", file=sys.stderr, flush=True)
     stop_event = threading.Event()
     t = threading.Thread(target=_prober_loop, args=(stop_event,), daemon=True)
     t.start()
