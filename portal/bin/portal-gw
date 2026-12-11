@@ -459,6 +459,49 @@ def port_session(app, port, profile=None):
         return app["sess_lo"]
     return app["sess"]
 
+
+def evict_idle_connections(sess, host, port):
+    """Drop idle pooled upstream connections for (host, port).
+
+    aiohttp keeps keep-alive sockets in ``connector._conns`` (active
+    requests/WebSockets live in ``_acquired`` and are untouched). After a
+    body-forward failure the underlying socket is poisoned, so evict the
+    idle ones for this (host, port) only -- other ports and live WS stay
+    connected. Safe no-op when the connector exposes no ``_conns`` (e.g. a
+    future aiohttp)."""
+    connector = getattr(sess, "connector", None)
+    conns = getattr(connector, "_conns", None)
+    if not conns:
+        return 0
+    evicted = 0
+    try:
+        keys = [k for k in list(conns.keys())
+                if getattr(k, "host", None) == host
+                and getattr(k, "port", None) == port]
+    except Exception:
+        return 0
+    for key in keys:
+        queue = None
+        try:
+            queue = conns.pop(key, None)
+        except Exception:
+            try:
+                del conns[key]
+                queue = None
+            except Exception:
+                queue = None
+        if not queue:
+            continue
+        for item in list(queue):
+            proto = item[0] if isinstance(item, tuple) else item
+            try:
+                proto.close()
+            except Exception:
+                pass
+            evicted += 1
+    return evicted
+
+
 def port_auto_login(port, profile=None):
     """M-551: the email this port auto-logs-in as, or "" when unset."""
     _p = profile if isinstance(profile, dict) else port_profile(port)
@@ -822,9 +865,16 @@ validate_origin = origin_allowed
 is_origin_allowed = origin_allowed
 
 
+# True RFC 2616 hop-by-hop headers. `content-length` / `content-encoding`
+# are NOT hop-by-hop in the strict sense, but aiohttp re-frames responses,
+# so they must still be stripped on the response side (RESP_HOP). On the
+# request side (REQ_HOP) they are preserved so a fixed-length upload keeps
+# the client's Content-Length instead of being re-framed as chunked (M-834).
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
        "te", "trailer", "transfer-encoding", "upgrade", "content-length",
        "content-encoding"}
+REQ_HOP = HOP - {"content-length", "content-encoding"}
+RESP_HOP = set(HOP)
 STRIP = {"x-frame-options", "cross-origin-resource-policy",
          "cross-origin-opener-policy"}
 SWFILE = os.path.join(HERE, "lib", "pgw", "sw.js")
@@ -1251,7 +1301,7 @@ async def gw(request):
                 if _minted_cookies:
                     print(f"portal-gw: auto-login {port} minted {len(_minted_cookies)} cookies", flush=True)
     hdr = {k: v for k, v in request.headers.items()
-           if k.lower() not in HOP
+           if k.lower() not in REQ_HOP
            and k.lower() not in SPOOFABLE_IDENTITY_HEADERS
            and k.lower() not in ("host", "accept-encoding", "origin",
                                  "referer", "sec-fetch-site")}
@@ -1343,7 +1393,7 @@ async def gw(request):
             h = {}
             for k, v in r.headers.items():
                 kl = k.lower()
-                if kl in HOP or kl in STRIP:
+                if kl in RESP_HOP or kl in STRIP:
                     continue
                 if kl == "content-security-policy":
                     v = re.sub(r"frame-ancestors[^;]*;?", "", v)
@@ -1422,6 +1472,10 @@ async def gw(request):
                 await resp.write(chunk)
             return resp
     except aiohttp.ClientError as e:
+        try:
+            evict_idle_connections(sess, _host, port)
+        except Exception:
+            pass
         return web.Response(status=502, text=f"upstream {port}: {e}")
 
 
