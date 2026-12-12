@@ -449,6 +449,7 @@ const PROBE_TTL_MS = 60 * 1000;
 let tailnetOk = null;   // null = unknown, true/false = probed
 let tailnetAt = 0;
 let tailnetProbe = null;
+let tailnetRttMs = null;  // probe round-trip, only meaningful when tailnetOk is true
 
 async function loadTailnetHost() {
   if (TAILNET_HOST) return TAILNET_HOST;
@@ -474,6 +475,7 @@ async function probeTailnet(force) {
   if (!force && tailnetOk !== null && now - tailnetAt < PROBE_TTL_MS) return tailnetOk;
   if (tailnetProbe) return tailnetProbe;
   tailnetProbe = (async () => {
+    const started = performance.now();
     try {
       const ctl = new AbortController();
       const t = setTimeout(() => ctl.abort(), 2000);
@@ -482,13 +484,60 @@ async function probeTailnet(force) {
         res = await fetch(`${TAILNET_HOST}/pgw-ping`, { mode: "cors", cache: "no-store", signal: ctl.signal });
       } finally { clearTimeout(t); }
       tailnetOk = res.ok;
-    } catch { tailnetOk = false; }
+      tailnetRttMs = tailnetOk ? Math.round(performance.now() - started) : null;
+    } catch { tailnetOk = false; tailnetRttMs = null; }
     tailnetAt = Date.now();
     tailnetProbe = null;
     try { sessionStorage.setItem("portal.ext.tailnet", tailnetOk ? "1" : "0"); } catch { /* private mode */ }
+    renderNetPill();
     return tailnetOk;
   })();
   return tailnetProbe;
+}
+
+/* -- path indicator (M-835) ------------------------------------------------
+ * One fixed pill on the portal page saying whether this tab is served over
+ * the tailnet fast path or the public Cloudflare path. The chooser above
+ * already knows the answer; without a visible badge a dead tailnet vhost
+ * looks identical to a working one. Click re-probes. */
+function ensureNetPillStyles() {
+  if (document.getElementById("portal-net-pill-style")) return;
+  const style = document.createElement("style");
+  style.id = "portal-net-pill-style";
+  style.textContent =
+    "#portal-net-pill{position:fixed;right:12px;bottom:12px;z-index:2147483000;display:inline-flex;" +
+    "align-items:center;gap:6px;padding:4px 10px;border-radius:999px;cursor:pointer;" +
+    "font:600 12px/1.4 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;" +
+    "color:#e8ecf1;background:rgba(28,32,38,.88);border:1px solid rgba(255,255,255,.14);" +
+    "box-shadow:0 2px 10px rgba(0,0,0,.28);user-select:none}" +
+    "#portal-net-pill .dot{width:7px;height:7px;border-radius:50%;background:#9aa4b2}" +
+    "#portal-net-pill[data-via=tailnet]{border-color:rgba(74,222,128,.55)}" +
+    "#portal-net-pill[data-via=tailnet] .dot{background:#4ade80}" +
+    "#portal-net-pill[data-via=public]{border-color:rgba(251,191,36,.5)}" +
+    "#portal-net-pill[data-via=public] .dot{background:#fbbf24}";
+  document.head.appendChild(style);
+}
+
+function renderNetPill() {
+  if (tailnetOk === null || !document.body) return;
+  if (document.getElementById("gwbadge")) return;  // /ports page has its own badge
+  ensureNetPillStyles();
+  let pill = document.getElementById("portal-net-pill");
+  if (!pill) {
+    pill = document.createElement("div");
+    pill.id = "portal-net-pill";
+    pill.setAttribute("role", "status");
+    pill.innerHTML = '<span class="dot"></span><span class="label"></span>';
+    pill.addEventListener("click", () => probeTailnet(true).then(rewritePortIframes));
+    document.body.appendChild(pill);
+  }
+  const via = tailnetOk ? "tailnet" : "public";
+  pill.dataset.via = via;
+  const rtt = tailnetOk && tailnetRttMs !== null ? ` · ${tailnetRttMs} ms` : "";
+  pill.querySelector(".label").textContent = `ports: ${via}${rtt}`;
+  pill.title = tailnetOk
+    ? `Served over Tailscale (${TAILNET_HOST}) — port tabs bypass Cloudflare. Click to re-probe.`
+    : "Served over the public Cloudflare path — the tailnet gateway probe failed. Click to re-probe.";
 }
 
 function rewritePortIframes() {

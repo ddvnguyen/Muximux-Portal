@@ -25,6 +25,7 @@ def _load_services_api(tmp_dir: str, caddy_admin_url: str):
     os.environ["SERVICES_TOKEN_FILE"] = os.path.join(tmp_dir, ".services.token")
     os.environ["SERVICES_CADDY_JSON"] = os.path.join(tmp_dir, "caddy.json")
     os.environ["SERVICES_SPLIT_DNS_PATH"] = os.path.join(tmp_dir, "split-dns.hosts")
+    os.environ["GATEWAY_APPS_PATH"] = os.path.join(tmp_dir, "gateway-apps.json")
     os.environ["CF_DNS_TOKEN_FILE"] = os.path.join(tmp_dir, ".cf-dns-token")
     os.environ["CADDY_ADMIN_URL"] = caddy_admin_url
     path = os.path.join(PORTAL_DIR, "bin", "services-api")
@@ -79,6 +80,86 @@ def test_caddy_json_generation_allowlist_and_headers():
     assert "match" not in catch_all
     assert catch_all["handle"][0]["handler"] == "static_response"
     assert catch_all["handle"][0]["status_code"] == 404
+
+
+def test_caddy_json_serves_tailnet_host():
+    """M-835: the tailnet vhost must survive caddy.json generation.
+
+    Without it the browser's https://<tailnet_host>/pgw-ping probe gets 404
+    "not registered", tailnetOk flips false and every iframe silently stays on
+    the Cloudflare path.
+    """
+    services = [serviceslib.validate_service({"slug": "dsh-x", "host": "192.168.7.99", "port": 3181})]
+    cfg = serviceslib.build_caddy_config(
+        services,
+        tailnet_hosts=["https://cachyos-server-01.zubron-denebola.ts.net/"],
+    )
+    routes = cfg["apps"]["http"]["servers"]["portal_http"]["routes"]
+    portal_route = next(r for r in routes if "portal.ddvnguyen.com" in (r.get("match", [{}])[0].get("host") or []))
+    assert "cachyos-server-01.zubron-denebola.ts.net" in portal_route["match"][0]["host"]
+    # Same subroutes, so /pgw-ping and /p/<n>/ resolve on the tailnet host too.
+    paths = [m["path"] for r in portal_route["handle"][0]["routes"] for m in [r.get("match", [{}])[0]] if "path" in m]
+    assert "/pgw-ping" in [p for group in paths for p in group]
+
+
+def test_caddy_json_labels_serving_path_with_x_via():
+    """M-835: every response carries X-Via naming the path it was served over."""
+    cfg = serviceslib.build_caddy_config(
+        [], tailnet_hosts=["https://cachyos-server-01.zubron-denebola.ts.net"]
+    )
+    routes = cfg["apps"]["http"]["servers"]["portal_http"]["routes"]
+    stamps = [r["handle"][0]["response"]["set"]["X-Via"][0] for r in routes[:4]]
+    assert stamps == ["tailnet", "tailnet", "cloudflare", "direct"]
+    # tailscale serve terminates TLS and proxies over loopback, so the host
+    # match is what actually fires for a tailnet browser.
+    assert routes[0]["match"][0]["host"] == ["cachyos-server-01.zubron-denebola.ts.net"]
+    assert routes[1]["match"][0]["remote_ip"]["ranges"] == ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
+    assert routes[2]["match"][0]["header"] == {"Cf-Ray": ["*"]}
+    assert "match" not in routes[3]
+    # Middleware, not replacements: the vhost route below still answers.
+    assert all(r["terminal"] is False for r in routes[:4])
+    assert routes[4]["match"][0]["host"][0] == "portal.ddvnguyen.com"
+    assert "host" not in routes[1]["match"][0]
+
+
+def test_normalize_host_accepts_url_and_bare_name():
+    assert serviceslib.normalize_host("https://cachyos-server-01.zubron-denebola.ts.net/") == (
+        "cachyos-server-01.zubron-denebola.ts.net"
+    )
+    assert serviceslib.normalize_host("CachyOS-Server-01.zubron-denebola.ts.net:443") == (
+        "cachyos-server-01.zubron-denebola.ts.net"
+    )
+    assert serviceslib.normalize_host("") == ""
+
+
+def test_services_api_regenerates_tailnet_vhost_from_gateway_apps():
+    """Regression: a tailnet_host in gateway-apps.json reaches the generated caddy.json."""
+    from http.server import BaseHTTPRequestHandler
+
+    class FakeCaddyAdmin(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.send_response(200)
+            self.end_headers()
+
+    admin_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeCaddyAdmin)
+    threading.Thread(target=admin_srv.serve_forever, daemon=True).start()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = _load_services_api(tmp, f"http://127.0.0.1:{admin_srv.server_address[1]}")
+            with open(mod.GATEWAY_APPS_PATH, "w", encoding="utf-8") as f:
+                json.dump({"tailnet_host": "https://cachyos-server-01.zubron-denebola.ts.net"}, f)
+            mod.apply_downstream([], reload_caddy_live=True)
+            generated = json.load(open(mod.CADDY_JSON_PATH, encoding="utf-8"))
+        routes = generated["apps"]["http"]["servers"]["portal_http"]["routes"]
+        portal_route = next(r for r in routes if "host" in (r.get("match", [{}])[0]))
+        hosts = portal_route["match"][0]["host"]
+        assert "cachyos-server-01.zubron-denebola.ts.net" in hosts
+    finally:
+        admin_srv.shutdown()
 
 
 def test_split_dns_hosts_sync():
