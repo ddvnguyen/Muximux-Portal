@@ -243,10 +243,102 @@ def test_muximux_sync_native_mode():
     assert by_name["Ports"]["url"] == "/ports/"
 
 
-@pytest.mark.parametrize("slug", ["portal", "portal2", "code", "multica", "server", "incus", "oauth", "duc-feed-backend", "chat", "atlas"])
+@pytest.mark.parametrize("slug", ["portal", "portal2", "code", "incus", "oauth", "duc-feed-backend", "chat", "atlas"])
 def test_reserved_slugs_rejected(slug):
+    """External hostnames managed elsewhere must not be registerable as services."""
     with pytest.raises(serviceslib.ServiceError, match="reserved"):
         serviceslib.validate_service({"slug": slug, "host": "192.168.7.99", "port": 8080})
+
+
+@pytest.mark.parametrize("slug", ["multica", "opencode", "grafana", "freebuff", "server"])
+def test_canonical_slugs_accepted(slug):
+    """Canonical portal slugs are now first-class services (M-849)."""
+    svc = serviceslib.validate_service({"slug": slug, "host": "192.168.7.99", "port": 8080})
+    assert svc["slug"] == slug
+    assert svc["caddy_managed"] is True
+    assert svc["public_host"] is None
+
+
+def test_public_host_field():
+    """public_host overrides the slug-based hostname (M-849)."""
+    svc = serviceslib.validate_service({
+        "slug": "test",
+        "host": "127.0.0.1",
+        "port": 8080,
+        "public_host": "custom.ddvnguyen.com",
+    })
+    assert svc["public_host"] == "custom.ddvnguyen.com"
+
+    svc2 = serviceslib.validate_service({"slug": "test2", "host": "127.0.0.1", "port": 8080})
+    assert svc2["public_host"] is None
+
+
+def test_caddy_managed_field():
+    """caddy_managed controls Caddy/Split-DNS inclusion (M-849)."""
+    svc = serviceslib.validate_service({
+        "slug": "test",
+        "host": "127.0.0.1",
+        "port": 8080,
+        "caddy_managed": False,
+    })
+    assert svc["caddy_managed"] is False
+
+    svc2 = serviceslib.validate_service({"slug": "test2", "host": "127.0.0.1", "port": 8080})
+    assert svc2["caddy_managed"] is True
+
+
+def test_caddy_managed_false_excluded_from_config():
+    """Services with caddy_managed=False are excluded from Caddy/Split-DNS (M-849)."""
+    services = [
+        serviceslib.validate_service({
+            "slug": "managed",
+            "host": "192.168.7.99",
+            "port": 8080,
+        }),
+        serviceslib.validate_service({
+            "slug": "external",
+            "host": "192.168.7.99",
+            "port": 9090,
+            "caddy_managed": False,
+        }),
+    ]
+    cfg = serviceslib.build_caddy_config(services, cloudflare_dns_token_present=True)
+    routes = cfg["apps"]["http"]["servers"]["portal_http"]["routes"]
+    hosts = [r.get("match", [{}])[0].get("host") for r in routes if r.get("match")]
+
+    # managed service appears
+    assert ["managed.ddvnguyen.com"] in hosts
+    # external service does not
+    assert ["external.ddvnguyen.com"] not in hosts
+
+    # Split-DNS also excludes caddy_managed=False
+    dns_content = serviceslib.build_split_dns_hosts(services)
+    assert "managed.ddvnguyen.com" in dns_content
+    assert "external.ddvnguyen.com" not in dns_content
+
+
+def test_public_host_in_caddy_and_split_dns():
+    """public_host is used in Caddy routes and Split-DNS instead of slug (M-849)."""
+    services = [
+        serviceslib.validate_service({
+            "slug": "myservice",
+            "host": "192.168.7.99",
+            "port": 8080,
+            "public_host": "custom.ddvnguyen.com",
+        }),
+    ]
+    cfg = serviceslib.build_caddy_config(services, cloudflare_dns_token_present=True)
+    routes = cfg["apps"]["http"]["servers"]["portal_http"]["routes"]
+    hosts = [r.get("match", [{}])[0].get("host") for r in routes if r.get("match")]
+
+    # custom hostname appears, slug-based does not
+    assert ["custom.ddvnguyen.com"] in hosts
+    assert ["myservice.ddvnguyen.com"] not in hosts
+
+    # Split-DNS also uses public_host
+    dns_content = serviceslib.build_split_dns_hosts(services)
+    assert "custom.ddvnguyen.com" in dns_content
+    assert "myservice.ddvnguyen.com" not in dns_content
 
 
 def test_services_api_rollback_on_caddy_failure():

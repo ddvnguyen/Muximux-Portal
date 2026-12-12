@@ -11,20 +11,27 @@ import urllib.error
 import urllib.request
 
 SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+# Canonical portal-managed slugs — services that ARE registered in the portal
+# and get Caddy reverse-proxy routes. These were previously in RESERVED_SLUGS
+# but are now allowed as first-class portal services (M-849).
+CANONICAL_SLUGS = frozenset({
+    "multica",
+    "opencode",
+    "grafana",
+    "freebuff",
+    "server",
+})
+
 # Existing Cloudflare DNS / tunnel hostnames under ddvnguyen.com that must not be
-# hijacked by Split-DNS or Caddy (dsh-x / dsh-z are intentionally managed here).
+# hijacked by Split-DNS or Caddy. These are truly external hostnames managed
+# elsewhere (Cloudflare Tunnel, other DNS records, etc.).
 RESERVED_SLUGS = frozenset({
     "portal",
     "portal2",
     "code",
-    "multica",
-    "server",
     "incus",
     "oauth",
     "ssh-server",
-    "opencode",
-    "grafana",
-    "freebuff",
     "gate-way",
     "chat",
     "atlas",
@@ -226,6 +233,17 @@ def validate_service(raw: dict, *, require_slug: bool = True, existing_slug: str
     tls_insecure = bool(raw.get("tls_insecure_skip_verify", scheme == "https"))
     enabled = bool(raw.get("enabled", True))
 
+    # public_host: override the slug-based hostname for Caddy/Split-DNS (M-849).
+    # When set, Caddy matches and Split-DNS uses this instead of {slug}.{base_domain}.
+    # Useful for services whose canonical hostname differs from their slug.
+    public_host = str(raw.get("public_host") or "").strip() or None
+
+    # caddy_managed: when False, the service stays in the registry but is NOT
+    # included in the Caddy reverse-proxy config or Split-DNS hosts file.
+    # Use for services that have their own external ingress (e.g. Cloudflare
+    # Tunnel H2 directly to the upstream). Default: True (M-849).
+    caddy_managed = bool(raw.get("caddy_managed", True))
+
     icon = raw.get("icon")
     if icon is None:
         icon = {}
@@ -249,6 +267,8 @@ def validate_service(raw: dict, *, require_slug: bool = True, existing_slug: str
         "path": path,
         "icon": icon,
         "enabled": enabled,
+        "public_host": public_host,
+        "caddy_managed": caddy_managed,
     }
 
 
@@ -269,6 +289,10 @@ def probe_service(svc: dict, timeout: float = 2.0) -> dict:
 
 def _service_reverse_proxy_route(svc: dict, base_domain: str) -> dict:
     """Build a Caddy route object for a single registered service."""
+    # Skip services that are not Caddy-managed (M-849).
+    if not svc.get("caddy_managed", True):
+        return {}
+
     upstream_dial = f"{svc['host']}:{svc['port']}"
     rp_handler: dict = {
         "handler": "reverse_proxy",
@@ -297,8 +321,10 @@ def _service_reverse_proxy_route(svc: dict, base_domain: str) -> dict:
             "protocol": "http",
             "tls": tls_cfg,
         }
+    # Use public_host if set, otherwise slug-based hostname (M-849).
+    hostname = svc.get("public_host") or f"{svc['slug']}.{base_domain}"
     return {
-        "match": [{"host": [f"{svc['slug']}.{base_domain}"]}],
+        "match": [{"host": [hostname]}],
         "handle": [rp_handler],
         "terminal": True,
     }
@@ -406,7 +432,7 @@ def build_caddy_config(
     routes: list[dict] = []
     routes.extend(_portal_host_routes(base_domain, services_api_addr=services_api_addr))
     for svc in services:
-        if svc.get("enabled", True):
+        if svc.get("enabled", True) and svc.get("caddy_managed", True):
             routes.append(_service_reverse_proxy_route(svc, base_domain))
     # Default catch-all returns 404 (allowlist-only)
     routes.append(
@@ -502,8 +528,10 @@ def build_split_dns_hosts(
         f"{tailnet_ip} portal2.{base_domain}",
     ]
     for svc in services:
-        if svc.get("enabled", True):
-            lines.append(f"{tailnet_ip} {svc['slug']}.{base_domain}")
+        if svc.get("enabled", True) and svc.get("caddy_managed", True):
+            # Use public_host if set, otherwise slug-based hostname (M-849).
+            hostname = svc.get("public_host") or f"{svc['slug']}.{base_domain}"
+            lines.append(f"{tailnet_ip} {hostname}")
     return "\n".join(lines) + "\n"
 
 
