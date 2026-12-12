@@ -218,3 +218,33 @@ static:
     unit: hydra-dashboard.service
     health: http://127.0.0.1:8098/
     portal: {title: Hydra dashboard, tab: false}
+
+  - id: mmx-z.pc           # powercontext server: dashboard UI + memory API
+    app: mmx
+    lane: z
+    role: pc
+    port: 8000
+    bind: 127.0.0.1
+    unit: ""
+    health: http://127.0.0.1:8000/dashboard/home
+    portal: {title: PowerContext, tab: true}
+
+  - id: mmx-z.review       # plannotator inbox; root origin on :3391
+    app: mmx
+    lane: z
+    role: review
+    port: 32891
+    bind: 127.0.0.1
+    unit: ""
+    health: http://127.0.0.1:32891/
+    portal: {title: Plannotator Inbox, tab: true}
+
+  - id: agents.basalt      # basalt-qwen4.service: web UI + OpenAI API (M-737)
+    app: agents
+    lane: none
+    role: basalt
+    port: 8085
+    bind: 127.0.0.1
+    unit: basalt-qwen4.service
+    health: http://127.0.0.1:8085/health
+    portal: {title: Basalt, tab: true}

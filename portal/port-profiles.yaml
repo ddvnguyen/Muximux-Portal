@@ -87,3 +87,36 @@ profiles:
     tailnet_url: ""
     spa: true
     origin: rewrite
+  8085:
+    label: Basalt
+    scheme: http
+    host: 127.0.0.1
+    path: /
+    open: auto
+    newtab: false
+    pinned: false
+    tailnet_url: ""
+    spa: true
+    origin: rewrite
+  8000:
+    label: PowerContext
+    scheme: http
+    host: 127.0.0.1
+    path: /
+    open: auto
+    newtab: false
+    pinned: false
+    tailnet_url: ""
+    spa: true
+    origin: rewrite
+  32891:
+    label: Plannotator Inbox
+    scheme: http
+    host: 127.0.0.1
+    path: /
+    open: auto
+    newtab: false
+    pinned: false
+    tailnet_url: ""
+    spa: true
+    origin: rewrite
