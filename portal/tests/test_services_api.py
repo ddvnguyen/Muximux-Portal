@@ -25,6 +25,7 @@ def _load_services_api(tmp_dir: str, caddy_admin_url: str):
     os.environ["SERVICES_TOKEN_FILE"] = os.path.join(tmp_dir, ".services.token")
     os.environ["SERVICES_CADDY_JSON"] = os.path.join(tmp_dir, "caddy.json")
     os.environ["SERVICES_SPLIT_DNS_PATH"] = os.path.join(tmp_dir, "split-dns.hosts")
+    os.environ["GATEWAY_APPS_PATH"] = os.path.join(tmp_dir, "gateway-apps.json")
     os.environ["CF_DNS_TOKEN_FILE"] = os.path.join(tmp_dir, ".cf-dns-token")
     os.environ["CADDY_ADMIN_URL"] = caddy_admin_url
     path = os.path.join(PORTAL_DIR, "bin", "services-api")
@@ -79,6 +80,86 @@ def test_caddy_json_generation_allowlist_and_headers():
     assert "match" not in catch_all
     assert catch_all["handle"][0]["handler"] == "static_response"
     assert catch_all["handle"][0]["status_code"] == 404
+
+
+def test_caddy_json_serves_tailnet_host():
+    """M-835: the tailnet vhost must survive caddy.json generation.
+
+    Without it the browser's https://<tailnet_host>/pgw-ping probe gets 404
+    "not registered", tailnetOk flips false and every iframe silently stays on
+    the Cloudflare path.
+    """
+    services = [serviceslib.validate_service({"slug": "dsh-x", "host": "192.168.7.99", "port": 3181})]
+    cfg = serviceslib.build_caddy_config(
+        services,
+        tailnet_hosts=["https://cachyos-server-01.zubron-denebola.ts.net/"],
+    )
+    routes = cfg["apps"]["http"]["servers"]["portal_http"]["routes"]
+    portal_route = next(r for r in routes if "portal.ddvnguyen.com" in (r.get("match", [{}])[0].get("host") or []))
+    assert "cachyos-server-01.zubron-denebola.ts.net" in portal_route["match"][0]["host"]
+    # Same subroutes, so /pgw-ping and /p/<n>/ resolve on the tailnet host too.
+    paths = [m["path"] for r in portal_route["handle"][0]["routes"] for m in [r.get("match", [{}])[0]] if "path" in m]
+    assert "/pgw-ping" in [p for group in paths for p in group]
+
+
+def test_caddy_json_labels_serving_path_with_x_via():
+    """M-835: every response carries X-Via naming the path it was served over."""
+    cfg = serviceslib.build_caddy_config(
+        [], tailnet_hosts=["https://cachyos-server-01.zubron-denebola.ts.net"]
+    )
+    routes = cfg["apps"]["http"]["servers"]["portal_http"]["routes"]
+    stamps = [r["handle"][0]["response"]["set"]["X-Via"][0] for r in routes[:4]]
+    assert stamps == ["tailnet", "tailnet", "cloudflare", "direct"]
+    # tailscale serve terminates TLS and proxies over loopback, so the host
+    # match is what actually fires for a tailnet browser.
+    assert routes[0]["match"][0]["host"] == ["cachyos-server-01.zubron-denebola.ts.net"]
+    assert routes[1]["match"][0]["remote_ip"]["ranges"] == ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
+    assert routes[2]["match"][0]["header"] == {"Cf-Ray": ["*"]}
+    assert "match" not in routes[3]
+    # Middleware, not replacements: the vhost route below still answers.
+    assert all(r["terminal"] is False for r in routes[:4])
+    assert routes[4]["match"][0]["host"][0] == "portal.ddvnguyen.com"
+    assert "host" not in routes[1]["match"][0]
+
+
+def test_normalize_host_accepts_url_and_bare_name():
+    assert serviceslib.normalize_host("https://cachyos-server-01.zubron-denebola.ts.net/") == (
+        "cachyos-server-01.zubron-denebola.ts.net"
+    )
+    assert serviceslib.normalize_host("CachyOS-Server-01.zubron-denebola.ts.net:443") == (
+        "cachyos-server-01.zubron-denebola.ts.net"
+    )
+    assert serviceslib.normalize_host("") == ""
+
+
+def test_services_api_regenerates_tailnet_vhost_from_gateway_apps():
+    """Regression: a tailnet_host in gateway-apps.json reaches the generated caddy.json."""
+    from http.server import BaseHTTPRequestHandler
+
+    class FakeCaddyAdmin(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.send_response(200)
+            self.end_headers()
+
+    admin_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeCaddyAdmin)
+    threading.Thread(target=admin_srv.serve_forever, daemon=True).start()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = _load_services_api(tmp, f"http://127.0.0.1:{admin_srv.server_address[1]}")
+            with open(mod.GATEWAY_APPS_PATH, "w", encoding="utf-8") as f:
+                json.dump({"tailnet_host": "https://cachyos-server-01.zubron-denebola.ts.net"}, f)
+            mod.apply_downstream([], reload_caddy_live=True)
+            generated = json.load(open(mod.CADDY_JSON_PATH, encoding="utf-8"))
+        routes = generated["apps"]["http"]["servers"]["portal_http"]["routes"]
+        portal_route = next(r for r in routes if "host" in (r.get("match", [{}])[0]))
+        hosts = portal_route["match"][0]["host"]
+        assert "cachyos-server-01.zubron-denebola.ts.net" in hosts
+    finally:
+        admin_srv.shutdown()
 
 
 def test_split_dns_hosts_sync():
@@ -384,3 +465,110 @@ def test_services_api_rollback_on_caddy_failure():
         finally:
             srv.shutdown()
             admin_srv.shutdown()
+
+
+def test_public_host_url_value_normalized_in_caddy_routes():
+    """URL-valued public_host is normalized to bare host in Caddy match.host (M-849)."""
+    services = [
+        serviceslib.validate_service({
+            "slug": "urlsvc",
+            "host": "192.168.7.99",
+            "port": 8080,
+            "public_host": "https://custom.ddvnguyen.com/path",
+        }),
+    ]
+    cfg = serviceslib.build_caddy_config(services, cloudflare_dns_token_present=True)
+    routes = cfg["apps"]["http"]["servers"]["portal_http"]["routes"]
+    hosts = [r.get("match", [{}])[0].get("host") for r in routes if r.get("match")]
+    # URL is normalized to bare hostname — no scheme or path leaks into match.host
+    assert ["custom.ddvnguyen.com"] in hosts
+    assert not any("https://" in (h or [""])[0] for h in hosts)
+    assert not any("/path" in (h or [""])[0] for h in hosts)
+
+
+def test_public_host_url_value_normalized_in_split_dns():
+    """URL-valued public_host is normalized to bare host in split-dns hosts (M-849)."""
+    services = [
+        serviceslib.validate_service({
+            "slug": "urlsvc2",
+            "host": "192.168.7.99",
+            "port": 8080,
+            "public_host": "https://custom2.ddvnguyen.com:8443/path",
+        }),
+    ]
+    dns_content = serviceslib.build_split_dns_hosts(services)
+    # Normalized bare host appears; raw URL does not
+    assert "custom2.ddvnguyen.com" in dns_content
+    assert "https://" not in dns_content
+    assert ":8443" not in dns_content
+
+
+def test_enrich_service_uses_public_host_url(tmp_path):
+    """_enrich_service builds url from public_host when set (M-849)."""
+    os.environ["PORTAL_CONFIG_DIR"] = str(tmp_path)
+    os.environ["SERVICES_STORE_PATH"] = os.path.join(str(tmp_path), "services.json")
+    os.environ["SERVICES_TOKEN_FILE"] = os.path.join(str(tmp_path), ".services.token")
+    os.environ["SERVICES_CADDY_JSON"] = os.path.join(str(tmp_path), "caddy.json")
+    os.environ["SERVICES_SPLIT_DNS_PATH"] = os.path.join(str(tmp_path), "split-dns.hosts")
+    os.environ["GATEWAY_APPS_PATH"] = os.path.join(str(tmp_path), "gateway-apps.json")
+    os.environ["CF_DNS_TOKEN_FILE"] = os.path.join(str(tmp_path), ".cf-dns-token")
+    os.environ["CADDY_ADMIN_URL"] = "http://127.0.0.1:1"  # dummy
+    path = os.path.join(PORTAL_DIR, "bin", "services-api")
+    loader = importlib.machinery.SourceFileLoader("services_api_enrich", path)
+    spec = importlib.util.spec_from_loader("services_api_enrich", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+
+    # bare hostname
+    svc = {"slug": "testsvc", "host": "127.0.0.1", "port": 8080,
+           "public_host": "myapp.ddvnguyen.com", "path": "/app"}
+    out = mod._enrich_service(svc)
+    assert out["url"] == "https://myapp.ddvnguyen.com/app"
+
+    # full URL with https scheme
+    svc2 = {"slug": "testsvc2", "host": "127.0.0.1", "port": 8080,
+            "public_host": "https://myapp2.ddvnguyen.com", "path": "/"}
+    out2 = mod._enrich_service(svc2)
+    assert out2["url"] == "https://myapp2.ddvnguyen.com/"
+
+    # full URL with http scheme
+    svc3 = {"slug": "testsvc3", "host": "127.0.0.1", "port": 8080,
+            "public_host": "http://myapp3.ddvnguyen.com"}
+    out3 = mod._enrich_service(svc3)
+    assert out3["url"] == "http://myapp3.ddvnguyen.com/"
+
+    # no public_host — falls back to slug
+    svc4 = {"slug": "testsvc4", "host": "127.0.0.1", "port": 8080}
+    out4 = mod._enrich_service(svc4)
+    assert "testsvc4.ddvnguyen.com" in out4["url"]
+
+
+def test_desired_native_uses_public_host(monkeypatch):
+    """desired_native builds origin from public_host when set (M-849)."""
+    os.environ["PORTAL_CONFIG_DIR"] = str(tempfile.gettempdir())
+    path = os.path.join(PORTAL_DIR, "bin", "portal-muximux-sync")
+    loader = importlib.machinery.SourceFileLoader("muximux_sync_mod", path)
+    spec = importlib.util.spec_from_loader("muximux_sync_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+
+    # fake services API response with public_host entries
+    fake_services = [
+        {"slug": "myapp", "title": "MyApp", "path": "/dashboard",
+         "public_host": "myapp.ddvnguyen.com", "enabled": True},
+        {"slug": "urlsvc", "title": "URLSvc", "path": "/ui",
+         "public_host": "https://urlsvc.example.com", "enabled": True},
+        {"slug": "slsvc", "title": "SLSvc",
+         "enabled": True},  # no public_host — slug fallback
+    ]
+
+    def fake_api(base, method, api_path):
+        return {"services": fake_services}
+
+    monkeypatch.setattr(mod, "api", fake_api)
+    apps = mod.desired_native(base_domain="ddvnguyen.com")
+    urls = {a["name"]: a["url"] for a in apps}
+
+    assert urls["MyApp"] == "https://myapp.ddvnguyen.com/dashboard"
+    assert urls["URLSvc"] == "https://urlsvc.example.com/ui"
+    assert urls["SLSvc"] == "https://slsvc.ddvnguyen.com/"

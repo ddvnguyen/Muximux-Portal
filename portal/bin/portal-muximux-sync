@@ -109,8 +109,19 @@ def desired_native(services_api=SERVICES_API, base_domain=BASE_DOMAIN):
         path = svc.get("path") or "/"
         if not path.startswith("/"):
             path = "/" + path
-        origin = f"https://{slug}.{base_domain}"
+        # M-849: public_host overrides the slug-based origin (bare host or URL).
+        public = (svc.get("public_host") or "").strip()
+        if public:
+            if "://" in public:
+                origin = public.rstrip("/")
+            else:
+                origin = f"https://{public}"
+        else:
+            origin = f"https://{slug}.{base_domain}"
         icon = svc.get("icon") or {"type": "url", "url": f"{origin}/favicon.ico"}
+        # honor an explicit icon override stored on the registry entry
+        if isinstance(svc.get("icon"), dict) and svc.get("icon"):
+            icon = svc.get("icon")
         apps.append({
             "name": name,
             "url": f"{origin}{path}",
