@@ -449,7 +449,7 @@ const PROBE_TTL_MS = 60 * 1000;
 let tailnetOk = null;   // null = unknown, true/false = probed
 let tailnetAt = 0;
 let tailnetProbe = null;
-let tailnetRttMs = null;  // probe round-trip, only meaningful when tailnetOk is true
+let tailnetRttMs = null;  // probe round-trip ms (both paths; Owner: pill shows latency only)
 
 async function loadTailnetHost() {
   if (TAILNET_HOST) return TAILNET_HOST;
@@ -484,8 +484,8 @@ async function probeTailnet(force) {
         res = await fetch(`${TAILNET_HOST}/pgw-ping`, { mode: "cors", cache: "no-store", signal: ctl.signal });
       } finally { clearTimeout(t); }
       tailnetOk = res.ok;
-      tailnetRttMs = tailnetOk ? Math.round(performance.now() - started) : null;
-    } catch { tailnetOk = false; tailnetRttMs = null; }
+      tailnetRttMs = Math.round(performance.now() - started);
+    } catch { tailnetOk = false; tailnetRttMs = Math.round(performance.now() - started); }
     tailnetAt = Date.now();
     tailnetProbe = null;
     try { sessionStorage.setItem("portal.ext.tailnet", tailnetOk ? "1" : "0"); } catch { /* private mode */ }
@@ -496,25 +496,24 @@ async function probeTailnet(force) {
 }
 
 /* -- path indicator (M-835) ------------------------------------------------
- * One fixed pill on the portal page saying whether this tab is served over
- * the tailnet fast path or the public Cloudflare path. The chooser above
- * already knows the answer; without a visible badge a dead tailnet vhost
- * looks identical to a working one. Click re-probes. */
+ * Minimal latency dot (Owner 2026-12-12): dot + probe ms only, 80% text,
+ * 30% transparent. Green = tailnet fast path, blue = public Cloudflare
+ * path. Full path stays in the title tooltip. Click re-probes. */
 function ensureNetPillStyles() {
   if (document.getElementById("portal-net-pill-style")) return;
   const style = document.createElement("style");
   style.id = "portal-net-pill-style";
   style.textContent =
     "#portal-net-pill{position:fixed;right:12px;bottom:12px;z-index:2147483000;display:inline-flex;" +
-    "align-items:center;gap:6px;padding:4px 10px;border-radius:999px;cursor:pointer;" +
-    "font:600 12px/1.4 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;" +
+    "align-items:center;gap:5px;padding:2px 8px;border-radius:999px;cursor:pointer;opacity:.7;" +
+    "font:600 10px/1.4 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;" +
     "color:#e8ecf1;background:rgba(28,32,38,.88);border:1px solid rgba(255,255,255,.14);" +
     "box-shadow:0 2px 10px rgba(0,0,0,.28);user-select:none}" +
-    "#portal-net-pill .dot{width:7px;height:7px;border-radius:50%;background:#9aa4b2}" +
+    "#portal-net-pill .dot{width:6px;height:6px;border-radius:50%;background:#9aa4b2}" +
     "#portal-net-pill[data-via=tailnet]{border-color:rgba(74,222,128,.55)}" +
     "#portal-net-pill[data-via=tailnet] .dot{background:#4ade80}" +
-    "#portal-net-pill[data-via=public]{border-color:rgba(251,191,36,.5)}" +
-    "#portal-net-pill[data-via=public] .dot{background:#fbbf24}";
+    "#portal-net-pill[data-via=public]{border-color:rgba(96,165,250,.55)}" +
+    "#portal-net-pill[data-via=public] .dot{background:#60a5fa}";
   document.head.appendChild(style);
 }
 
@@ -533,11 +532,11 @@ function renderNetPill() {
   }
   const via = tailnetOk ? "tailnet" : "public";
   pill.dataset.via = via;
-  const rtt = tailnetOk && tailnetRttMs !== null ? ` · ${tailnetRttMs} ms` : "";
-  pill.querySelector(".label").textContent = `ports: ${via}${rtt}`;
+  pill.querySelector(".label").textContent =
+    tailnetRttMs !== null ? `${tailnetRttMs} ms` : "";
   pill.title = tailnetOk
-    ? `Served over Tailscale (${TAILNET_HOST}) — port tabs bypass Cloudflare. Click to re-probe.`
-    : "Served over the public Cloudflare path — the tailnet gateway probe failed. Click to re-probe.";
+    ? `tailnet · ${tailnetRttMs !== null ? tailnetRttMs + " ms" : "ok"} via ${TAILNET_HOST} — port tabs bypass Cloudflare. Click to re-probe.`
+    : `public · ${tailnetRttMs !== null ? tailnetRttMs + " ms" : "probe failed"} — public Cloudflare path. Click to re-probe.`;
 }
 
 function rewritePortIframes() {
