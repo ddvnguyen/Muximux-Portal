@@ -7,7 +7,10 @@
     "hydra.grafana",
     "dsh-x.web",
     "dsh-z.web",
-    "freebuff.web"
+    "freebuff.web",
+    "agents.basalt",
+    "mmx-z.pc",
+    "mmx-z.review"
   ],
   "registered_apps": [],
   "tailnet_host": "",
