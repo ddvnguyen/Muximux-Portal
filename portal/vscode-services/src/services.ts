@@ -19,14 +19,62 @@ export interface ServiceEntry {
   mode: 'browser' | 'direct';
 }
 
-/** Workspace-local registry root: <repo>/portal, resolved from this file. */
-export function portalDir(): string {
-  // out/services.js -> ../../  == vscode-services/.. == portal/
-  return path.resolve(__dirname, '..', '..');
+/** The portal deployment that owns bin/portal-add and services.tsv on this
+ *  machine; Caddy serves it and the portal tools write to it. */
+export const LIVE_PORTAL_DIR = '/mnt/workspace/portal';
+
+/**
+ * Directories that may hold the portal registry, most specific first.
+ *
+ * The extension is installed into ~/.vscode-server/extensions, so a path
+ * relative to out/services.js only works in a source checkout; on the
+ * installed copy it pointed at the extensions dir and the side bar listed
+ * nothing (Owner review, M-750). Search the real candidates instead.
+ */
+export function portalDirCandidates(extra: string[] = []): string[] {
+  const out: string[] = [];
+  const add = (p?: string) => {
+    if (p && !out.includes(p)) {
+      out.push(p);
+    }
+  };
+  add(process.env.SERVICES_PORTAL_DIR);
+  // The deployed portal: bin/portal-add and bin/portal-rm are hard-coded to
+  // it, so reading anywhere else makes a registered service invisible until
+  // the two copies are synced.
+  add(LIVE_PORTAL_DIR);
+  // Open workspace folders are the fallback when the portal moves.
+  for (const dir of extra) {
+    add(dir);
+    add(path.join(dir, 'portal'));
+  }
+  // Source checkout: <repo>/portal/vscode-services/out -> <repo>/portal
+  add(path.resolve(__dirname, '..', '..'));
+  add(path.join(os.homedir(), 'Muximux-Portal', 'portal'));
+  add('/mnt/workspace/Muximux-Portal/portal');
+  return out;
 }
 
-export function servicesFile(dir?: string): string {
-  return path.join(dir ?? portalDir(), 'services.tsv');
+function ownsRegistry(dir: string): boolean {
+  return (
+    fs.existsSync(path.join(dir, 'services.tsv')) ||
+    fs.existsSync(path.join(dir, 'bin', 'portal-add'))
+  );
+}
+
+/** The portal directory that owns services.tsv, or null when this machine
+ *  has no registry (set SERVICES_PORTAL_DIR to point at one). */
+export function portalDir(extra: string[] = []): string | null {
+  for (const dir of portalDirCandidates(extra)) {
+    if (ownsRegistry(dir)) {
+      return dir;
+    }
+  }
+  return null;
+}
+
+export function servicesFile(dir?: string | null): string {
+  return path.join(dir ?? portalDir() ?? '', 'services.tsv');
 }
 
 function tabStateFile(): string {
@@ -208,8 +256,13 @@ export interface PortalTools {
 }
 
 /** Shell out to the portal's own tools so both UIs share one store. */
-export function realPortalTools(dir?: string): PortalTools {
+export function realPortalTools(dir?: string | null): PortalTools {
   const root = dir ?? portalDir();
+  if (!root) {
+    throw new Error(
+      'portal registry not found; set SERVICES_PORTAL_DIR to the portal directory',
+    );
+  }
   const run = (script: string, args: string[]) => {
     const res = cp.spawnSync(script, args, {
       cwd: path.join(root, 'bin'),

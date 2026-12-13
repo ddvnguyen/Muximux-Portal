@@ -2,7 +2,7 @@
   "name": "vscode-services",
   "displayName": "Services",
   "description": "Open any localhost port in a VS Code tab: server-browser rendering or a direct code-server proxy frame.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "ddvnguyen",
   "license": "MIT",
   "engines": {
@@ -32,11 +32,13 @@
       },
       {
         "command": "services.registerService",
-        "title": "Services: Register Service..."
+        "title": "Services: Register Service...",
+        "icon": "resources/add.svg"
       },
       {
         "command": "services.removeService",
-        "title": "Services: Remove Service..."
+        "title": "Services: Remove Service...",
+        "icon": "resources/remove.svg"
       }
     ],
     "viewsContainers": {
@@ -63,11 +65,13 @@
           "command": "services.registerService",
           "when": "view == services.sidebar",
           "group": "navigation@1"
-        },
+        }
+      ],
+      "view/item/context": [
         {
           "command": "services.removeService",
-          "when": "view == services.sidebar",
-          "group": "navigation@2"
+          "when": "view == services.sidebar && viewItem == service",
+          "group": "inline@1"
         }
       ]
     }
