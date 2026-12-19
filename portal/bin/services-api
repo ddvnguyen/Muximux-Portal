@@ -31,6 +31,11 @@ CADDY_JSON_PATH = os.environ.get("SERVICES_CADDY_JSON") or os.path.join(CONFIG_D
 GATEWAY_APPS_PATH = os.environ.get("GATEWAY_APPS_PATH") or os.path.join(CONFIG_DIR, "gateway-apps.json")
 SPLIT_DNS_PATH = os.environ.get("SERVICES_SPLIT_DNS_PATH") or os.path.join(CONFIG_DIR, "split-dns.hosts")
 CF_DNS_TOKEN_FILE = os.environ.get("CF_DNS_TOKEN_FILE") or os.path.join(CONFIG_DIR, ".cf-dns-token")
+# M-1040: the owner step (and the live portal-caddy unit's EnvironmentFile)
+# use .cf-dns-env holding CLOUDFLARE_API_TOKEN=... — accept it here too, or
+# services-api keeps generating the internal-CA issuer and :443 TLS never
+# becomes publicly valid even after the token lands.
+CF_DNS_ENV_FILE = os.environ.get("CF_DNS_ENV_FILE") or os.path.join(CONFIG_DIR, ".cf-dns-env")
 BASE_DOMAIN = os.environ.get("PORTAL_BASE_DOMAIN") or serviceslib.DEFAULT_BASE_DOMAIN
 TAILNET_IP = os.environ.get("PORTAL_TAILNET_IP") or serviceslib.DEFAULT_TAILNET_IP
 CADDY_ADMIN_URL = os.environ.get("CADDY_ADMIN_URL") or f"http://{serviceslib.DEFAULT_CADDY_ADMIN}"
@@ -64,9 +69,22 @@ def _cf_token_present() -> bool:
     if os.environ.get("CLOUDFLARE_API_TOKEN", "").strip():
         return True
     try:
-        return os.path.exists(CF_DNS_TOKEN_FILE) and os.path.getsize(CF_DNS_TOKEN_FILE) > 0
+        if os.path.exists(CF_DNS_TOKEN_FILE) and os.path.getsize(CF_DNS_TOKEN_FILE) > 0:
+            return True
     except OSError:
-        return False
+        pass
+    # .cf-dns-env: shell-style KEY=VALUE lines; a non-empty
+    # CLOUDFLARE_API_TOKEN value means the Cloudflare DNS issuer applies.
+    try:
+        with open(CF_DNS_ENV_FILE, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("CLOUDFLARE_API_TOKEN="):
+                    if line.split("=", 1)[1].strip().strip("'\""):
+                        return True
+    except OSError:
+        pass
+    return False
 
 
 def _trigger_muximux_sync() -> None:

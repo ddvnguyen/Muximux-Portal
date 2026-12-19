@@ -1,0 +1,18 @@
+[Unit]
+Description=portal2 Split-DNS forwarder (dnsmasq)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=portal
+# M-1040: --filter-AAAA/--filter-rr=HTTPS keep Cloudflare AAAA/HTTPS answers
+# from leaking for split-DNS names, which would let browsers bypass the
+# tailnet path. This resolver only serves ddvnguyen.com split names (the
+# host Incus proxy 100.108.233.103:53 forwards here), so filtering is safe.
+ExecStart=/usr/sbin/dnsmasq -k --listen-address=127.0.0.1 --port=5353 --bind-interfaces --no-hosts --no-resolv --server=1.1.1.1 --addn-hosts=/mnt/workspace/portal-config/split-dns.hosts --cache-size=256 --filter-AAAA --filter-rr=HTTPS --log-facility=-
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
