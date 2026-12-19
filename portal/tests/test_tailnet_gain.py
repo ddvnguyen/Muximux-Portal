@@ -51,6 +51,8 @@ def test_check_and_script_routes_are_no_store():
                 by_path[p] = r
     check = by_path["/__tailnet-gain"]
     assert check["handle"][0]["response"]["set"]["Cache-Control"] == ["no-store"]
+    # Edge-only marker the badge keys on (not a bare 200).
+    assert check["handle"][0]["response"]["set"]["X-Tailnet-Gain"] == ["1"]
     assert check["handle"][1]["handler"] == "static_response"
     assert check["handle"][1]["status_code"] == 200
     script = by_path["/__tailnet-gain.js"]
@@ -71,11 +73,21 @@ def test_document_route_injects_badge_before_proxy():
     handlers = [h["handler"] for h in doc_route["handle"]]
     assert handlers == ["headers", "replace_response", "reverse_proxy"]
     # Identity encoding on the document request only, so replace-response
-    # never has to rewrite a gzip/zstd body.
+    # never has to rewrite a gzip/zstd body; conditional headers deleted so
+    # a 304 cannot reuse a cached copy without the badge.
     assert doc_route["handle"][0]["request"]["set"]["Accept-Encoding"] == ["identity"]
+    assert doc_route["handle"][0]["request"]["delete"] == ["If-None-Match", "If-Modified-Since"]
+    # Response match: inline text/html only — downloads (attachments,
+    # octet-stream, .js) must pass through byte-identical.
+    assert doc_route["handle"][1]["match"] == {
+        "headers": {"Content-Type": ["text/html*"], "Content-Disposition": None}
+    }
     replacements = {r["search"]: r["replace"] for r in doc_route["handle"][1]["replacements"]}
     assert replacements["</body>"].endswith("</body>")
     assert "/__tailnet-gain.js" in replacements["</body>"]
+    # Sole anchor: no </html> rule (would rewrite </body> literals inside
+    # inline scripts and break them).
+    assert set(replacements) == {"</body>"}
 
 
 def test_plain_route_follows_document_route_unrewritten():
@@ -99,6 +111,13 @@ def test_http_server_service_route_unrewritten():
     routes = _servers(cfg)["portal_http"]["routes"]
     svc = next(r for r in routes if r.get("match", [{}])[0].get("host") == ["dsh-z.ddvnguyen.com"])
     assert [h["handler"] for h in svc["handle"]] == ["reverse_proxy"]
+
+
+def test_badge_script_keys_on_marker_header_not_status():
+    # Upstreams that answer 200 to any path (freebuff, cockpit) must not be
+    # able to fake a dot once the tab leaves the tailnet.
+    assert "x-tailnet-gain" in serviceslib.TAILNET_GAIN_JS
+    assert "r.ok ?" not in serviceslib.TAILNET_GAIN_JS
 
 
 def test_caddy_managed_false_has_no_tailnet_gain_routes():

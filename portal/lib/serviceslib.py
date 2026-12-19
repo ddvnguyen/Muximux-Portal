@@ -165,7 +165,10 @@ TAILNET_GAIN_JS = """\
   }
   function check() {
     fetch('/__tailnet-gain', {cache: 'no-store'}).then(function (r) {
-      ensure().style.display = r.ok ? 'block' : 'none';
+      // Show the dot only on the edge's own marker header, never on r.ok
+      // alone: some upstreams (freebuff, cockpit) answer 200 to any path,
+      // so an open tab that leaves the tailnet would keep a false dot.
+      ensure().style.display = r.headers.get('x-tailnet-gain') === '1' ? 'block' : 'none';
     }).catch(function () { if (dot) dot.style.display = 'none'; });
   }
   document.addEventListener('visibilitychange', function () { if (!document.hidden) check(); });
@@ -386,23 +389,44 @@ def _service_tailnet_gain_routes(svc: dict, base_domain: str) -> list[dict]:
     takes the plain reverse-proxy route untouched (assets, APIs, uploads,
     WebSocket upgrades are never body-rewritten). Accept-Encoding is forced
     to identity upstream on document requests only, so the replacement does
-    not have to fight gzip/zstd bodies. ``</body>`` is the primary anchor;
-    ``</html>`` covers shells without an explicit body close. The injected
-    script is idempotent, so a page containing both anchors is harmless.
+    not have to fight gzip/zstd bodies, and conditional request headers are
+    deleted there so a 304 can never reuse a cached copy without the badge.
+
+    replace-response has no request routing of its own, so the handler
+    carries a response match: only inline ``text/html`` responses (no
+    Content-Disposition) are rewritten. Downloads — .js/HTML attachments,
+    octet-stream files — pass through byte-identical even on a document
+    navigation. The sole anchor is ``</body>`` (a ``</html>`` rule would
+    also rewrite a literal ``</body>`` inside an inline script and break
+    it; see the known-limit note in docs/TAILNET-GAIN.md).
     """
     if not svc.get("caddy_managed", True):
         return []
     hostname = _service_hostname(svc, base_domain)
     replacements = [
         {"search": "</body>", "replace": TAILNET_GAIN_SCRIPT_TAG + "</body>"},
-        {"search": "</html>", "replace": TAILNET_GAIN_SCRIPT_TAG + "</html>"},
     ]
     return [
         {
             "match": [{"host": [hostname], "header": {"Sec-Fetch-Dest": ["document"]}}],
             "handle": [
-                {"handler": "headers", "request": {"set": {"Accept-Encoding": ["identity"]}}},
-                {"handler": "replace_response", "replacements": replacements},
+                {
+                    "handler": "headers",
+                    "request": {
+                        "delete": ["If-None-Match", "If-Modified-Since"],
+                        "set": {"Accept-Encoding": ["identity"]},
+                    },
+                },
+                {
+                    "handler": "replace_response",
+                    "replacements": replacements,
+                    "match": {
+                        "headers": {
+                            "Content-Type": ["text/html*"],
+                            "Content-Disposition": None,
+                        }
+                    },
+                },
                 _service_rp_handler(svc, base_domain),
             ],
             "terminal": True,
@@ -421,7 +445,18 @@ def _tailnet_gain_routes() -> list[dict]:
         {
             "match": [{"path": [TAILNET_GAIN_CHECK_PATH]}],
             "handle": [
-                {"handler": "headers", "response": {"set": {"Cache-Control": ["no-store"]}}},
+                {
+                    "handler": "headers",
+                    "response": {
+                        "set": {
+                            "Cache-Control": ["no-store"],
+                            # Edge-only marker: the badge script keys on this
+                            # header, not on a 200, so upstreams that answer
+                            # 200 to any path cannot fake a tailnet dot.
+                            "X-Tailnet-Gain": ["1"],
+                        }
+                    },
+                },
                 {"handler": "static_response", "status_code": 200, "body": "ok\n"},
             ],
             "terminal": True,

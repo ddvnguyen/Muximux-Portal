@@ -50,7 +50,7 @@ pgw-ping tailnet probe and X-Via host match key off this value;
 
 ```bash
 incus config device add portal tailnet-https proxy \
-  listen=tcp:100.108.233.103:443 connect=tcp:127.0.0.1:443 bind_host=true
+  listen=tcp:100.108.233.103:443 connect=tcp:127.0.0.1:443
 ```
 
 Then, for dsh-x, dsh-z, dsh-v and multica:
@@ -72,9 +72,24 @@ nothing listening yet). Rollback: delete that nameserver entry.
   source is 127.0.0.1, so `X-Via` remote-IP matching cannot identify the
   tailnet path — do not reuse it for the badge.
 - Injection happens only on document navigations
-  (`Sec-Fetch-Dest: document`); assets/APIs/uploads/WebSockets are never
-  body-rewritten. Upstream `Accept-Encoding: identity` is forced on those
-  document requests only.
+  (`Sec-Fetch-Dest: document`) whose response is inline `text/html` (no
+  `Content-Disposition`), via a `replace_response` response match;
+  assets/APIs/uploads/WebSockets and all downloads (.js/HTML attachments,
+  octet-stream) are never body-rewritten. Upstream
+  `Accept-Encoding: identity` is forced on those document requests only,
+  and `If-None-Match`/`If-Modified-Since` are deleted there so a 304 can
+  never reuse a cached copy without the badge. The dot keys on the
+  edge-only `X-Tailnet-Gain: 1` response header of `/__tailnet-gain`, not
+  on a 200 — upstreams like freebuff/cockpit answer 200 to any path and
+  would otherwise fake a dot after the tab leaves the tailnet.
+- Known limit: the sole injection anchor is `</body>`. A literal
+  `</body>` inside an inline script of the served HTML would be rewritten
+  and break that script (reproduced in review; current app homepages each
+  carry one such literal). Accepted for step 1 because the plain
+  Cloudflare path is untouched, but step-4 checks must include loading
+  each app homepage and confirming its inline scripts still run; if an
+  app breaks, do not register it (`caddy_managed=false`) until its
+  template stops emitting the literal.
 - Devices with their own secure DNS (DoH/Private DNS) bypass split DNS and
   stay on Cloudflare (no dot) — correct degradation, no breakage.
 - There is no automatic fallback while Tailscale is connected: if the
