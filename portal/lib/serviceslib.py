@@ -138,6 +138,42 @@ DEFAULT_TAILNET_IP = "100.108.233.103"
 # CGNAT (IPv4) and the Tailscale ULA (IPv6) ranges: a client inside them
 # reached Caddy over the tailnet, not through the Cloudflare tunnel.
 TAILNET_RANGES = ("100.64.0.0/10", "fd7a:115c:a1e0::/48")
+
+# M-1040 tailnet-gain: on the :443 (tailnet) server only, Caddy answers a
+# no-store check endpoint and injects a tiny badge script into HTML document
+# responses. The script shows a dot only when the check answers, i.e. only
+# when the request really arrived over the tailnet edge. Keyed on the :443
+# server, NOT on X-Via: behind the Incus proxy the source address is
+# 127.0.0.1, so address/header heuristics cannot tell the paths apart.
+TAILNET_GAIN_CHECK_PATH = "/__tailnet-gain"
+TAILNET_GAIN_SCRIPT_PATH = "/__tailnet-gain.js"
+TAILNET_GAIN_SCRIPT_TAG = '<script src="/__tailnet-gain.js" defer></script>'
+TAILNET_GAIN_JS = """\
+(function () {
+  if (window.__tailnetGain) return;
+  window.__tailnetGain = 1;
+  var dot = null;
+  function ensure() {
+    if (dot) return dot;
+    dot = document.createElement('div');
+    dot.id = 'tailnet-gain-dot';
+    dot.title = 'Tailnet';
+    dot.setAttribute('aria-label', 'Tailnet');
+    dot.style.cssText = 'position:fixed;right:10px;bottom:10px;width:10px;height:10px;border-radius:50%;background:#34c759;z-index:2147483647;box-shadow:0 0 4px rgba(0,0,0,.4);display:none';
+    (document.body || document.documentElement).appendChild(dot);
+    return dot;
+  }
+  function check() {
+    fetch('/__tailnet-gain', {cache: 'no-store'}).then(function (r) {
+      ensure().style.display = r.ok ? 'block' : 'none';
+    }).catch(function () { if (dot) dot.style.display = 'none'; });
+  }
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) check(); });
+  window.addEventListener('online', check);
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', check);
+  else check();
+})();
+"""
 DEFAULT_SERVICES_API_ADDR = "127.0.0.1:3742"
 DEFAULT_CADDY_ADMIN = "127.0.0.1:2019"
 
@@ -290,12 +326,15 @@ def probe_service(svc: dict, timeout: float = 2.0) -> dict:
     return {"live": live, "latency_ms": latency_ms, "checked_at": checked_at}
 
 
-def _service_reverse_proxy_route(svc: dict, base_domain: str) -> dict:
-    """Build a Caddy route object for a single registered service."""
-    # Skip services that are not Caddy-managed (M-849).
-    if not svc.get("caddy_managed", True):
-        return {}
+def _service_hostname(svc: dict, base_domain: str) -> str:
+    """Hostname a service is matched and advertised on (M-849 public_host)."""
+    # normalize_host() strips scheme/port/path so a URL value ("https://x.com")
+    # never reaches Caddy match.host or split-dns.hosts as-is.
+    return normalize_host(svc.get("public_host") or "") or f"{svc['slug']}.{base_domain}"
 
+
+def _service_rp_handler(svc: dict, base_domain: str) -> dict:
+    """Build the reverse_proxy handler for a single registered service."""
     upstream_dial = f"{svc['host']}:{svc['port']}"
     rp_handler: dict = {
         "handler": "reverse_proxy",
@@ -324,15 +363,86 @@ def _service_reverse_proxy_route(svc: dict, base_domain: str) -> dict:
             "protocol": "http",
             "tls": tls_cfg,
         }
-    # Use public_host if set, otherwise slug-based hostname (M-849).
-    # normalize_host() strips scheme/port/path so a URL value ("https://x.com")
-    # never reaches Caddy match.host or split-dns.hosts as-is.
-    hostname = normalize_host(svc.get("public_host") or "") or f"{svc['slug']}.{base_domain}"
+    return rp_handler
+
+
+def _service_reverse_proxy_route(svc: dict, base_domain: str) -> dict:
+    """Build a Caddy route object for a single registered service."""
+    # Skip services that are not Caddy-managed (M-849).
+    if not svc.get("caddy_managed", True):
+        return {}
     return {
-        "match": [{"host": [hostname]}],
-        "handle": [rp_handler],
+        "match": [{"host": [_service_hostname(svc, base_domain)]}],
+        "handle": [_service_rp_handler(svc, base_domain)],
         "terminal": True,
     }
+
+
+def _service_tailnet_gain_routes(svc: dict, base_domain: str) -> list[dict]:
+    """M-1040: :443 service routes with badge-script injection on documents.
+
+    Document navigations (Sec-Fetch-Dest: document) get their HTML rewritten
+    by replace-response to inject /__tailnet-gain.js; every other request
+    takes the plain reverse-proxy route untouched (assets, APIs, uploads,
+    WebSocket upgrades are never body-rewritten). Accept-Encoding is forced
+    to identity upstream on document requests only, so the replacement does
+    not have to fight gzip/zstd bodies. ``</body>`` is the primary anchor;
+    ``</html>`` covers shells without an explicit body close. The injected
+    script is idempotent, so a page containing both anchors is harmless.
+    """
+    if not svc.get("caddy_managed", True):
+        return []
+    hostname = _service_hostname(svc, base_domain)
+    replacements = [
+        {"search": "</body>", "replace": TAILNET_GAIN_SCRIPT_TAG + "</body>"},
+        {"search": "</html>", "replace": TAILNET_GAIN_SCRIPT_TAG + "</html>"},
+    ]
+    return [
+        {
+            "match": [{"host": [hostname], "header": {"Sec-Fetch-Dest": ["document"]}}],
+            "handle": [
+                {"handler": "headers", "request": {"set": {"Accept-Encoding": ["identity"]}}},
+                {"handler": "replace_response", "replacements": replacements},
+                _service_rp_handler(svc, base_domain),
+            ],
+            "terminal": True,
+        },
+        {
+            "match": [{"host": [hostname]}],
+            "handle": [_service_rp_handler(svc, base_domain)],
+            "terminal": True,
+        },
+    ]
+
+
+def _tailnet_gain_routes() -> list[dict]:
+    """M-1040: check endpoint + badge script, served only on :443 (tailnet)."""
+    return [
+        {
+            "match": [{"path": [TAILNET_GAIN_CHECK_PATH]}],
+            "handle": [
+                {"handler": "headers", "response": {"set": {"Cache-Control": ["no-store"]}}},
+                {"handler": "static_response", "status_code": 200, "body": "ok\n"},
+            ],
+            "terminal": True,
+        },
+        {
+            "match": [{"path": [TAILNET_GAIN_SCRIPT_PATH]}],
+            "handle": [
+                {
+                    "handler": "headers",
+                    "response": {
+                        "set": {
+                            "Content-Type": ["application/javascript; charset=utf-8"],
+                            "Cache-Control": ["no-store"],
+                        }
+                    },
+                },
+                {"handler": "static_response", "status_code": 200, "body": TAILNET_GAIN_JS},
+            ],
+            "terminal": True,
+        },
+    ]
 
 
 def _via_header_routes(
@@ -497,22 +607,19 @@ def build_caddy_config(
     cloudflare_dns_token_present: bool = False,
     tailnet_hosts: tuple[str, ...] | list[str] = (),
 ) -> dict:
-    """Build complete Caddy v2 JSON config for allowlist-only wildcard + portal hosts."""
-    routes: list[dict] = []
-    routes.extend(_via_header_routes(tailnet_hosts=tailnet_hosts))
-    routes.extend(
-        _portal_host_routes(
-            base_domain,
-            tailnet_hosts=tailnet_hosts,
-            services_api_addr=services_api_addr,
-        )
-    )
-    for svc in services:
-        if svc.get("enabled", True) and svc.get("caddy_managed", True):
-            routes.append(_service_reverse_proxy_route(svc, base_domain))
-    # Default catch-all returns 404 (allowlist-only)
-    routes.append(
-        {
+    """Build complete Caddy v2 JSON config for allowlist-only wildcard + portal hosts.
+
+    The :80/:3720 server and the :443 server share the portal and service
+    routes, except M-1040 tailnet-gain: the check endpoint, badge script and
+    HTML injection exist only on :443, which is reachable only over the
+    tailnet edge (Incus proxy 100.108.233.103:443). The public Cloudflare
+    path terminates at the tunnel and never reaches :443, so no dot can
+    appear there.
+    """
+
+    def _catch_all() -> dict:
+        # Default catch-all returns 404 (allowlist-only)
+        return {
             "handle": [
                 {
                     "handler": "static_response",
@@ -522,7 +629,35 @@ def build_caddy_config(
             ],
             "terminal": True,
         }
+
+    http_routes: list[dict] = []
+    http_routes.extend(_via_header_routes(tailnet_hosts=tailnet_hosts))
+    http_routes.extend(
+        _portal_host_routes(
+            base_domain,
+            tailnet_hosts=tailnet_hosts,
+            services_api_addr=services_api_addr,
+        )
     )
+    for svc in services:
+        if svc.get("enabled", True) and svc.get("caddy_managed", True):
+            http_routes.append(_service_reverse_proxy_route(svc, base_domain))
+    http_routes.append(_catch_all())
+
+    https_routes: list[dict] = []
+    https_routes.extend(_via_header_routes(tailnet_hosts=tailnet_hosts))
+    https_routes.extend(_tailnet_gain_routes())
+    https_routes.extend(
+        _portal_host_routes(
+            base_domain,
+            tailnet_hosts=tailnet_hosts,
+            services_api_addr=services_api_addr,
+        )
+    )
+    for svc in services:
+        if svc.get("enabled", True) and svc.get("caddy_managed", True):
+            https_routes.extend(_service_tailnet_gain_routes(svc, base_domain))
+    https_routes.append(_catch_all())
 
     if cloudflare_dns_token_present:
         issuers = [
@@ -549,12 +684,12 @@ def build_caddy_config(
                     "portal_http": {
                         "listen": [":80", ":3720"],
                         "automatic_https": {"disable": True},
-                        "routes": routes,
+                        "routes": http_routes,
                     },
                     "portal_https": {
                         "listen": [":443"],
                         "tls_connection_policies": [{}],
-                        "routes": routes,
+                        "routes": https_routes,
                     },
                 }
             },

@@ -1,0 +1,18 @@
+[Unit]
+Description=portal2 /api/services registry and health prober
+After=network-online.target portal-caddy.service
+Wants=network-online.target
+
+[Service]
+User=portal
+Environment=PORTAL_CONFIG_DIR=/mnt/workspace/portal-config
+Environment=HOME=/var/lib/portal
+Environment=SERVICES_SYNC_MUXIMUX=1
+EnvironmentFile=-/mnt/workspace/portal-config/.cf-dns-env
+WorkingDirectory=/mnt/workspace/portal
+ExecStart=/usr/bin/python3 -I /mnt/workspace/portal/bin/services-api
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
