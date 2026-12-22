@@ -15,7 +15,13 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { ServerBrowser, TabHandle, resolveBinary } from './browser';
+import {
+  ServerBrowser,
+  TabHandle,
+  isLocalUrl,
+  resolveBinary,
+  resolveLocalTarget,
+} from './browser';
 import {
   ServiceEntry,
   SavedTab,
@@ -23,9 +29,11 @@ import {
   findService,
   fullPath,
   loadServices,
+  portalDir,
   readSavedTabs,
   realPortalTools,
   sanitizeDownloadName,
+  servicesFile,
   splitPathQuery,
   tabKey,
   validatePort,
@@ -90,7 +98,14 @@ function getBrowser(): ServerBrowser {
         width: 1366,
         height: 850,
       },
-      async ({ targetId }) => openPopupTab(targetId),
+      async ({ targetId, url }) =>
+        openPopupTab(
+          targetId,
+          url,
+          process.env.SERVICES_DEFAULT_PORT
+            ? Number(process.env.SERVICES_DEFAULT_PORT)
+            : undefined,
+        ),
     );
     void browser.watchPopups().catch(() => undefined);
   }
@@ -99,20 +114,28 @@ function getBrowser(): ServerBrowser {
 
 /** Open a window.open popup target as a new Services tab. Returns the CDP session id or null. */
 const seenPopups = new Set<string>();
-async function openPopupTab(targetId: string): Promise<string | null> {
+async function openPopupTab(
+  targetId: string,
+  discoveredUrl: string,
+  fallbackPort?: number,
+): Promise<string | null> {
   if (!browser || seenPopups.has(targetId)) {
     return null;
   }
   seenPopups.add(targetId);
-  // The targetCreated URL is usually still empty (about:blank); attach
-  // first and read the committed URL from the page itself.
+  // Discovery usually carries an empty or not-yet-committed URL
+  // (about:blank); attach first and read the committed URL from the page.
+  let raw = discoveredUrl;
+  if (!raw || !isLocalUrl(raw)) {
+    raw = '';
+  }
   let attached;
   try {
-    attached = await browser.attachPopup(targetId);
+    attached = await browser.attachPopup(targetId, raw, fallbackPort);
   } catch {
     return null;
   }
-  let raw = '';
+  // Re-read after attach: discovery can carry a placeholder URL.
   try {
     raw = await browser.currentUrl(attached.sessionId);
   } catch {
@@ -311,6 +334,7 @@ async function openTab(
   urlPath: string,
   mode: 'browser' | 'direct',
   title: string,
+  fallbackPort?: number,
 ): Promise<void> {
   const bad = validatePort(port);
   if (bad) {
@@ -389,6 +413,7 @@ async function openTab(
     try {
       state.tab = await getBrowser().openPage(
         `http://127.0.0.1:${port}${pathOnly}${urlQuery}`,
+        fallbackPort,
       );
     } catch (err) {
       panel.webview.postMessage({
@@ -690,11 +715,7 @@ async function handleWebviewMessage(
       } catch {
         break;
       }
-      if (
-        parsed.hostname !== '127.0.0.1' &&
-        parsed.hostname !== 'localhost' &&
-        parsed.hostname !== '10.88.0.1'
-      ) {
+      if (!isLocalUrl(parsed.toString())) {
         state.panel.webview.postMessage({
           type: 'status',
           text: `refused non-local target ${parsed.hostname}`,
@@ -702,12 +723,19 @@ async function handleWebviewMessage(
         break;
       }
       if (tab) {
-        await b.navigate(tab.sessionId, next).catch((err: Error) =>
-          state.panel.webview.postMessage({
-            type: 'status',
-            text: `navigate failed: ${err.message}`,
-          }),
+        const resolved = await b.navigate(tab.sessionId, next, state.port).catch(
+          (err: Error) => {
+            state.panel.webview.postMessage({
+              type: 'status',
+              text: `navigate failed: ${err.message}`,
+            });
+            return null;
+          },
         );
+        if (resolved) {
+          state.urlPath = new URL(resolved).pathname || '/';
+          state.urlQuery = new URL(resolved).search || '';
+        }
         await pushFrame(state);
       }
       break;
@@ -769,36 +797,71 @@ async function handleWebviewMessage(
 
 class ServiceNode extends vscode.TreeItem {
   constructor(
-    public readonly label: string,
+    public readonly serviceName: string,
     public readonly port: number,
     public readonly mode: 'browser' | 'direct',
     public readonly urlPath: string,
+    group = '',
   ) {
-    super(`${label}  :${port}`, vscode.TreeItemCollapsibleState.None);
+    super(`${serviceName}  :${port}`, vscode.TreeItemCollapsibleState.None);
     this.command = {
       command: 'services.openServiceByName',
       title: 'Open',
       arguments: [this],
     };
-    this.tooltip = `Open ${label} on port ${port}`;
+    // Group rides on the row instead of a group parent node: one click
+    // opens a service, and the whole list stays visible at once.
+    this.description = group;
+    this.tooltip = `Open ${serviceName} on port ${port}${group ? ` (${group})` : ''}`;
     this.iconPath = new vscode.ThemeIcon('globe');
+    this.contextValue = 'service';
   }
 }
 
 class ServicesTreeProvider implements vscode.TreeDataProvider<ServiceNode> {
   private _onDidChange = new vscode.EventEmitter<ServiceNode | undefined>();
   readonly onDidChangeTreeData = this._onDidChange.event;
+  private _message: string | undefined;
+
+  /** Workspace folders are registry candidates, so opening the portal repo
+   *  itself works even when it lives outside the conventional paths. */
+  private hints(): string[] {
+    return (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
+  }
+
   getTreeItem(e: ServiceNode): vscode.TreeItem { return e; }
+
+  /** Named services from the same registry the tree lists. */
+  services(): ServiceEntry[] {
+    const dir = portalDir(this.hints());
+    return dir ? loadServices(servicesFile(dir)) : [];
+  }
+
   getChildren(): ServiceNode[] {
+    const dir = portalDir(this.hints());
+    if (!dir) {
+      // Say why the list is empty: a silent [] was indistinguishable from
+      // "no services" and read as the view not loading.
+      this._message = 'Service registry not found on this server (set SERVICES_PORTAL_DIR).';
+      return [];
+    }
     try {
-      const services = loadServices();
-      return services.map((s) =>
-        new ServiceNode(s.name || `:${s.port}`, s.port, s.mode, s.servicePath),
+      const services = loadServices(servicesFile(dir));
+      this._message = services.length
+        ? undefined
+        : 'No services registered yet. Use + to add one.';
+      return services.map(
+        (s) =>
+          new ServiceNode(s.name || `:${s.port}`, s.port, s.mode, s.servicePath, s.group),
       );
-    } catch {
+    } catch (err) {
+      this._message = `Cannot read ${servicesFile(dir)}: ${
+        err instanceof Error ? err.message : String(err)
+      }`;
       return [];
     }
   }
+  get message(): string | undefined { return this._message; }
   refresh(): void { this._onDidChange.fire(undefined); }
 }
 
@@ -808,6 +871,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const treeView = vscode.window.createTreeView('services.sidebar', {
     treeDataProvider: treeProvider,
   });
+  const syncMessage = () => {
+    treeView.message = treeProvider.message;
+  };
+  treeProvider.onDidChangeTreeData(syncMessage);
+  syncMessage();
   const statusItem = vscode.window.createStatusBarItem(
     vscode.StatusBarAlignment.Left,
     90,
@@ -835,6 +903,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         return;
       }
       const port = Number(raw.trim());
+      const fallbackPort = process.env.SERVICES_DEFAULT_PORT;
       const modePick = await vscode.window.showQuickPick(
         [
           { label: 'Server browser', detail: 'Works for every app', picked: true },
@@ -851,10 +920,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         '/',
         modePick.label === 'Direct frame' ? 'direct' : 'browser',
         `:${port}`,
+        fallbackPort ? Number(fallbackPort) : undefined,
       );
     }),
     vscode.commands.registerCommand('services.openService', async () => {
-      const services = loadServices();
+      const services = treeProvider.services();
       if (services.length === 0) {
         void vscode.window.showWarningMessage(
           'No named services (services.tsv is empty or missing).',
@@ -886,7 +956,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
     vscode.commands.registerCommand('services.openServiceByName', async (node: ServiceNode) => {
       if (!node) { return; }
-      await openTab(context, node.port, node.urlPath, node.mode, node.label);
+      await openTab(context, node.port, node.urlPath, node.mode, node.serviceName);
     }),
     vscode.commands.registerCommand('services.registerService', async () => {
       const name = await vscode.window.showInputBox({ prompt: 'Service name', ignoreFocusOut: true });
@@ -906,21 +976,33 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         void vscode.window.showErrorMessage(`Register failed: ${err instanceof Error ? err.message : err}`);
       }
     }),
-    vscode.commands.registerCommand('services.removeService', async () => {
-      const services = loadServices();
-      if (services.length === 0) { void vscode.window.showWarningMessage('No named services.'); return; }
-      const pick = await vscode.window.showQuickPick(
-        services.map((s) => ({ label: `${s.name}  :${s.port}`, description: s.group, service: s })),
-        { placeHolder: 'Remove service' },
-      );
-      if (!pick) { return; }
-      const svc = (pick as { service: ServiceEntry }).service;
-      const confirm = await vscode.window.showWarningMessage(`Remove ${svc.name}?`, { modal: true }, 'Remove');
+    // Called from a row's inline trash icon (the tree item is the argument)
+    // and from the palette, where it falls back to a picker.
+    vscode.commands.registerCommand('services.removeService', async (arg?: unknown) => {
+      let name: string | undefined;
+      let port: number | undefined;
+      if (arg instanceof ServiceNode) {
+        name = arg.serviceName;
+        port = arg.port;
+      } else {
+        const services = treeProvider.services();
+        if (services.length === 0) { void vscode.window.showWarningMessage('No named services.'); return; }
+        const pick = await vscode.window.showQuickPick(
+          services.map((s) => ({ label: `${s.name}  :${s.port}`, description: s.group, service: s })),
+          { placeHolder: 'Remove service' },
+        );
+        if (!pick) { return; }
+        const svc = (pick as { service: ServiceEntry }).service;
+        name = svc.name;
+        port = svc.port;
+      }
+      const label = port === undefined ? name : `${name}  :${port}`;
+      const confirm = await vscode.window.showWarningMessage(`Remove ${label}?`, { modal: true }, 'Remove');
       if (confirm !== 'Remove') { return; }
       try {
-        realPortalTools().remove(svc.name);
+        realPortalTools().remove(name);
         treeProvider.refresh();
-        void vscode.window.showInformationMessage(`Removed ${svc.name}.`);
+        void vscode.window.showInformationMessage(`Removed ${name}.`);
       } catch (err) {
         void vscode.window.showErrorMessage(`Remove failed: ${err instanceof Error ? err.message : err}`);
       }

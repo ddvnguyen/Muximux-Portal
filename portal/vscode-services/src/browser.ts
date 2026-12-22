@@ -63,6 +63,79 @@ export function resolveBinary(explicit?: string): string {
   );
 }
 
+/**
+ * Origins the extension may open, resolved in one place so a popup, an
+ * address entry and an openPage call cannot disagree about where a tab
+ * points. The server the extension runs on; add a host here only when it
+ * is the same machine.
+ */
+export const LOCAL_HOSTS = ['127.0.0.1', 'localhost', '10.88.0.1'] as const;
+
+export function isLocalHostname(host: string): boolean {
+  return (LOCAL_HOSTS as readonly string[]).includes(host);
+}
+
+export function isLocalUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'http:' && isLocalHostname(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Normalize a typed address into an http URL on a local host. Accepts a
+ * bare port ("4320"), a bare path ("/app/?x=1"), a bare host or a
+ * full URL:
+ *  - a bare host gets http:// so it does not silently try https
+ *  - 127.0.0.1 is normalized to localhost: they are the same socket, and
+ *    one spelling would otherwise produce a different URL/tab than the other.
+ *    Other local hosts (10.88.0.1) are kept as typed: they are a different
+ *    binding, not an alias for localhost.
+ *  - a non-local host or non-http scheme is refused (returns null)
+ *
+ * `fallbackPort` binds a bare path or a host without a port to the port
+ * of the tab the text came from.
+ */
+export function resolveLocalTarget(
+  input: string,
+  fallbackPort?: number,
+): string | null {
+  let raw = input.trim();
+  if (!raw) {
+    return null;
+  }
+  if (/^\d+$/.test(raw)) {
+    raw = `http://127.0.0.1:${fallbackPort ?? raw}/`;
+  } else if (/^\//.test(raw)) {
+    if (fallbackPort === undefined) {
+      return null;
+    }
+    raw = `http://127.0.0.1:${fallbackPort}${raw}`;
+  } else if (!/^https?:\/\//i.test(raw)) {
+    raw = `http://${raw}`;
+  }
+  if (/^\[[^\]]+\](:\d+)?$/.test(raw)) {
+    // Bare IPv6 literal: `new URL` would need a scheme, and it cannot be
+    // guessed whether a trailing port was part of the literal.
+    raw = `http://${raw}/`;
+  }
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== 'http:' || !isLocalHostname(u.hostname)) {
+    return null;
+  }
+  if (u.hostname === '127.0.0.1') {
+    u.hostname = 'localhost';
+  }
+  return u.toString();
+}
+
 export class ServerBrowser {
   private child: ChildProcess | null = null;
   private transport: PipeTransport | null = null;
@@ -166,9 +239,16 @@ export class ServerBrowser {
     });
   }
 
-  async openPage(url: string): Promise<TabHandle> {
+  async openPage(url: string, fallbackPort?: number): Promise<TabHandle> {
     await this.start();
     const session = this.requireSession();
+    if (!isLocalUrl(url)) {
+      const normalized = resolveLocalTarget(url, fallbackPort);
+      if (!normalized) {
+        throw new Error(`not a local http origin: ${url}`);
+      }
+      url = normalized;
+    }
     // Slice 3 popups: auto-attach window.open targets in the same browser
     // so new windows are not dropped; Page.enable per target still applies.
     await session.send('Target.setAutoAttach', {
@@ -210,8 +290,21 @@ export class ServerBrowser {
   }
 
   /** Attach to an already-created popup target (window.open). */
-  async attachPopup(targetId: string): Promise<TabHandle> {
+  async attachPopup(
+    targetId: string,
+    url: string,
+    fallbackPort?: number,
+  ): Promise<TabHandle> {
+    await this.start();
     const session = this.requireSession();
+    if (!isLocalUrl(url)) {
+      // Target discovery often carries an empty or not-yet-committed
+      // URL (about:blank); only a committed local page becomes a tab.
+      const normalized = resolveLocalTarget(url, fallbackPort);
+      if (!normalized) {
+        throw new Error(`popup is not a local http page: ${url || 'about:blank'}`);
+      }
+    }
     await session.send('Target.setAutoAttach', {
       autoAttach: true,
       waitForDebuggerOnStart: false,
@@ -253,10 +346,24 @@ export class ServerBrowser {
     return promise;
   }
 
-  async navigate(sessionId: string, url: string): Promise<void> {
+  /**
+   * Navigate a page to a typed address, accepting the same forms as the
+   * address bar: a bare port, a bare path or a local URL. Returns the
+   * normalized URL, or null when it is not a local http target.
+   */
+  async navigate(
+    sessionId: string,
+    input: string,
+    fallbackPort?: number,
+  ): Promise<string | null> {
+    const target = resolveLocalTarget(input, fallbackPort);
+    if (!target) {
+      return null;
+    }
     const session = this.requireSession();
-    await session.send('Page.navigate', { url }, sessionId);
+    await session.send('Page.navigate', { url: target }, sessionId);
     await this.waitForLoad(sessionId, 15000).catch(() => undefined);
+    return target;
   }
 
   async history(sessionId: string, delta: -1 | 1): Promise<boolean> {
