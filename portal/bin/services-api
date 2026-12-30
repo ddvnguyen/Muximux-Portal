@@ -8,10 +8,9 @@ Listens on 127.0.0.1:3742.
   PUT    /api/services/:slug    update an existing service (Bearer token required)
   DELETE /api/services/:slug    remove a service (Bearer token required)
 
-PUT sends the whole record: the validator requires every field, so callers
-(read /api/services or GET /api/services/:slug, then modify) must echo the
-current values. The catalog metadata fields (level/pinned/kind) are M-1156;
-a partial PUT returns 400 naming the missing field.
+PUT replaces the whole record (omitted optional fields fall back to their
+defaults), except the M-1156 catalog fields level/pinned/kind: when omitted,
+the stored values are kept so older clients do not reset them.
 """
 
 import hmac
@@ -200,24 +199,10 @@ def _probe_all_once() -> None:
         _probes.update(results)
 
 
-def _cfg_json(services: list[dict]) -> str:
-    return json.dumps(cfg_snapshot(services), indent=2) + "\n"
-
-
 def _prober_loop(stop_event: threading.Event) -> None:
     while not stop_event.is_set():
         _probe_all_once()
         stop_event.wait(PROBE_INTERVAL)
-
-
-def cfg_snapshot(services: list[dict]) -> dict:
-    """The Caddy config `services` would produce (M-1156)."""
-    return serviceslib.build_caddy_config(
-        services,
-        base_domain=BASE_DOMAIN,
-        cloudflare_dns_token_present=_cf_token_present(),
-        tailnet_hosts=_tailnet_hosts(),
-    )
 
 
 class ServicesHandler(BaseHTTPRequestHandler):
@@ -303,10 +288,6 @@ class ServicesHandler(BaseHTTPRequestHandler):
                 apply_downstream(previous, reload_caddy_live=False)
             except serviceslib.ServiceError:
                 pass
-            try:
-                serviceslib.atomic_write_text(CADDY_JSON_PATH, _cfg_json(previous), mode=0o644)
-            except OSError:
-                pass
             self._send(502, {"error": str(exc), "config_rolled_back": True})
             return False
         return True
@@ -358,6 +339,9 @@ class ServicesHandler(BaseHTTPRequestHandler):
             if idx is None:
                 self._send(404, {"error": f"service '{slug}' not found"})
                 return
+            for key in ("level", "pinned", "kind"):
+                if key not in body and key in services[idx]:
+                    svc[key] = services[idx][key]
             updated = list(services)
             updated[idx] = svc
             if not self._commit_update(services, updated):

@@ -720,6 +720,14 @@ def test_post_returns_catalog_metadata_and_down_since():
             assert dead["down_since"] is not None
             assert dead["level"] == "window" and dead["kind"] == "api"
 
+            # A PUT without the catalog fields keeps the stored values.
+            code, kept = req("PUT", "/api/services/codespace", {
+                "slug": "codespace", "title": "CodeSpace",
+                "host": "127.0.0.1", "port": 1,
+            })
+            assert code == 200
+            assert (kept["level"], kept["pinned"], kept["kind"]) == ("window", True, "api")
+
             code, listed = req("GET", "/api/services", {})
             assert code == 200
             entry = next(s for s in listed["services"] if s["slug"] == "codespace")
