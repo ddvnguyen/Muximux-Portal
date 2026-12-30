@@ -248,3 +248,33 @@ static:
     unit: basalt-qwen4.service
     health: http://127.0.0.1:8085/health
     portal: {title: Basalt, tab: true}
+
+  - id: omnilogue-none.web  # Omnilogue UI (M-1156); socat on tailnet IP :45002
+    app: omnilogue
+    lane: none
+    role: web
+    port: 45002
+    bind: 100.127.245.31
+    unit: ""
+    health: http://100.127.245.31:45002/
+    portal: {title: Omnilogue, tab: true}
+
+  - id: coder-none.web     # Coder server :7080 (M-1156)
+    app: coder
+    lane: none
+    role: web
+    port: 7080
+    bind: 100.127.245.31
+    unit: ""
+    health: http://100.127.245.31:7080/
+    portal: {title: Coder, tab: true}
+
+  - id: multica-z.web      # lane-z web board (M-1156), Multica web on :3190
+    app: multica
+    lane: z
+    role: web
+    port: 3190
+    bind: 100.127.245.31
+    unit: ""
+    health: http://100.127.245.31:3190/
+    portal: {title: Multica (lane z), tab: true}

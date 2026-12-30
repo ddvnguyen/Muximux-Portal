@@ -151,6 +151,9 @@ TAILNET_GAIN_SCRIPT_TAG = '<script src="/__tailnet-gain.js" defer></script>'
 TAILNET_GAIN_JS = """\
 (function () {
   if (window.__tailnetGain) return;
+  // M-1156: top window only — a service embedded in a DSH frame must not draw
+  // its own badge; the top window shows the single green dot.
+  try { if (window.top !== window) return; } catch (e) { return; }
   window.__tailnetGain = 1;
   var dot = null;
   function ensure() {
@@ -179,6 +182,12 @@ TAILNET_GAIN_JS = """\
 """
 DEFAULT_SERVICES_API_ADDR = "127.0.0.1:3742"
 DEFAULT_CADDY_ADMIN = "127.0.0.1:2019"
+
+# M-1156 catalog metadata consumed by @ddvnguyen/dsh-services (M-1157).
+VALID_LEVELS = frozenset({"panel", "tab", "window"})
+VALID_KINDS = frozenset({"page", "api"})
+DEFAULT_LEVEL = "tab"
+DEFAULT_KIND = "page"
 
 
 class ServiceError(ValueError):
@@ -286,6 +295,19 @@ def validate_service(raw: dict, *, require_slug: bool = True, existing_slug: str
     # Tunnel H2 directly to the upstream). Default: True (M-849).
     caddy_managed = bool(raw.get("caddy_managed", True))
 
+    # M-1156 catalog metadata: level (panel|tab|window), pinned (bool),
+    # kind (page|api). Defaults keep old records readable.
+    level = str(raw.get("level") or DEFAULT_LEVEL).strip().lower()
+    if level not in VALID_LEVELS:
+        raise ServiceError("level must be one of: panel, tab, window")
+    pinned_raw = raw.get("pinned", False)
+    if not isinstance(pinned_raw, bool):
+        raise ServiceError("pinned must be a boolean")
+    pinned = pinned_raw
+    kind = str(raw.get("kind") or DEFAULT_KIND).strip().lower()
+    if kind not in VALID_KINDS:
+        raise ServiceError("kind must be one of: page, api")
+
     icon = raw.get("icon")
     if icon is None:
         icon = {}
@@ -311,6 +333,9 @@ def validate_service(raw: dict, *, require_slug: bool = True, existing_slug: str
         "enabled": enabled,
         "public_host": public_host,
         "caddy_managed": caddy_managed,
+        "level": level,
+        "pinned": pinned,
+        "kind": kind,
     }
 
 
@@ -349,6 +374,7 @@ def _service_rp_handler(svc: dict, base_domain: str) -> dict:
                 "set": {
                     "Content-Security-Policy": [
                         f"frame-ancestors 'self' https://portal.{base_domain} https://code.{base_domain}"
+                        f" https://dsh-x.{base_domain} https://dsh-z.{base_domain}"
                     ]
                 },
             }
