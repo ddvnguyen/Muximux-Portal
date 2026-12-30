@@ -26,7 +26,7 @@ ENV_CONFIG_DIR = "PORTAL_CONFIG_DIR"
 # `bin/ports list --json` report a stale/empty registry.
 DEFAULT_HOME = "/mnt/workspace/portal-config"
 APPS = {"dsh", "mmx", "moct", "multica", "hydra", "agents", "freebuff",
-        "paperclip", "omnilogue"}
+        "paperclip", "omnilogue", "coder"}
 LANES = {"x", "z", "none"}
 TABS = {True, False, "auto"}
 ID_RE = re.compile(r"^([a-z][a-z0-9]*)(?:-([a-z0-9]+))?\.([a-z][a-z0-9]*)(?:\[[^\]]+\])?$")

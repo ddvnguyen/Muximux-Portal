@@ -7,6 +7,11 @@ Listens on 127.0.0.1:3742.
   POST   /api/services          register a new service (Bearer token required)
   PUT    /api/services/:slug    update an existing service (Bearer token required)
   DELETE /api/services/:slug    remove a service (Bearer token required)
+
+PUT sends the whole record: the validator requires every field, so callers
+(read /api/services or GET /api/services/:slug, then modify) must echo the
+current values. The catalog metadata fields (level/pinned/kind) are M-1156;
+a partial PUT returns 400 naming the missing field.
 """
 
 import hmac
@@ -140,8 +145,15 @@ def apply_downstream(services: list[dict], *, reload_caddy_live: bool = True) ->
 
 def _enrich_service(svc: dict) -> dict:
     out = dict(svc)
-    probe = _probes.get(svc["slug"]) or {"live": False, "latency_ms": None, "checked_at": None}
+    probe = _probes.get(svc["slug"]) or {
+        "live": False, "latency_ms": None, "checked_at": None, "down_since": None,
+    }
     out.update(probe)
+    # M-1156: expose catalog metadata even for pre-existing store records that
+    # have not been rewritten since the fields were introduced.
+    out.setdefault("level", serviceslib.DEFAULT_LEVEL)
+    out.setdefault("pinned", False)
+    out.setdefault("kind", serviceslib.DEFAULT_KIND)
     # M-849: public_host overrides the slug-based origin; accept a bare host
     # or a full URL and normalize to "scheme://host" for the advertised URL.
     public = (svc.get("public_host") or "").strip()
@@ -156,6 +168,24 @@ def _enrich_service(svc: dict) -> dict:
     return out
 
 
+def _probe_one(svc: dict) -> dict:
+    """Probe one service, preserving down_since across consecutive failures.
+
+    down_since is the first checked_at at which the service was observed down;
+    it clears to None as soon as a probe succeeds (M-1156). Disabled entries
+    are not health-checked, so they carry no down_since.
+    """
+    if not svc.get("enabled", True):
+        return {"live": False, "latency_ms": None, "checked_at": None, "down_since": None}
+    res = serviceslib.probe_service(svc)
+    previous = _probes.get(svc["slug"]) or {}
+    if res["live"]:
+        res["down_since"] = None
+    else:
+        res["down_since"] = previous.get("down_since") or res["checked_at"]
+    return res
+
+
 def _probe_all_once() -> None:
     try:
         with _lock:
@@ -164,19 +194,30 @@ def _probe_all_once() -> None:
         return
     results: dict[str, dict] = {}
     for svc in services:
-        if svc.get("enabled", True):
-            results[svc["slug"]] = serviceslib.probe_service(svc)
-        else:
-            results[svc["slug"]] = {"live": False, "latency_ms": None, "checked_at": None}
+        results[svc["slug"]] = _probe_one(svc)
     with _lock:
         _probes.clear()
         _probes.update(results)
+
+
+def _cfg_json(services: list[dict]) -> str:
+    return json.dumps(cfg_snapshot(services), indent=2) + "\n"
 
 
 def _prober_loop(stop_event: threading.Event) -> None:
     while not stop_event.is_set():
         _probe_all_once()
         stop_event.wait(PROBE_INTERVAL)
+
+
+def cfg_snapshot(services: list[dict]) -> dict:
+    """The Caddy config `services` would produce (M-1156)."""
+    return serviceslib.build_caddy_config(
+        services,
+        base_domain=BASE_DOMAIN,
+        cloudflare_dns_token_present=_cf_token_present(),
+        tailnet_hosts=_tailnet_hosts(),
+    )
 
 
 class ServicesHandler(BaseHTTPRequestHandler):
@@ -247,7 +288,12 @@ class ServicesHandler(BaseHTTPRequestHandler):
         self._send(404, {"error": f"service '{slug}' not found"})
 
     def _commit_update(self, previous: list[dict], updated: list[dict]) -> bool:
-        """Persist updated store, apply downstream, and roll back on failure."""
+        """Persist updated store, apply downstream, and roll back on failure.
+
+        On a Caddy failure the store and the regenerated caddy.json are rolled
+        back; Caddy itself may still hold the old config, so restart the
+        portal-services-api unit (it reconciles at startup) to resync.
+        """
         serviceslib.save_services(STORE_PATH, updated)
         try:
             apply_downstream(updated)
@@ -257,7 +303,11 @@ class ServicesHandler(BaseHTTPRequestHandler):
                 apply_downstream(previous, reload_caddy_live=False)
             except serviceslib.ServiceError:
                 pass
-            self._send(502, {"error": str(exc)})
+            try:
+                serviceslib.atomic_write_text(CADDY_JSON_PATH, _cfg_json(previous), mode=0o644)
+            except OSError:
+                pass
+            self._send(502, {"error": str(exc), "config_rolled_back": True})
             return False
         return True
 
@@ -284,7 +334,7 @@ class ServicesHandler(BaseHTTPRequestHandler):
             updated = services + [svc]
             if not self._commit_update(services, updated):
                 return
-            _probes[svc["slug"]] = serviceslib.probe_service(svc) if svc["enabled"] else {"live": False, "latency_ms": None, "checked_at": None}
+            _probes[svc["slug"]] = _probe_one(svc)
             self._send(201, _enrich_service(svc))
 
     def do_PUT(self) -> None:
@@ -312,7 +362,7 @@ class ServicesHandler(BaseHTTPRequestHandler):
             updated[idx] = svc
             if not self._commit_update(services, updated):
                 return
-            _probes[svc["slug"]] = serviceslib.probe_service(svc) if svc["enabled"] else {"live": False, "latency_ms": None, "checked_at": None}
+            _probes[svc["slug"]] = _probe_one(svc)
             self._send(200, _enrich_service(svc))
 
     def do_DELETE(self) -> None:

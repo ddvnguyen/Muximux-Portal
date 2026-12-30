@@ -460,7 +460,9 @@ async function loadNativeServices() {
     const tdHealth = document.createElement("td");
     const dot = document.createElement("span");
     dot.className = s.live ? "st-live" : "st-down";
-    dot.textContent = s.live ? `● live (${s.latency_ms ?? "?"} ms)` : "○ down";
+    dot.textContent = s.live
+      ? `● live (${s.latency_ms ?? "?"} ms)`
+      : (s.down_since ? `○ down since ${s.down_since}` : "○ down");
     tdHealth.append(dot);
     const tdAct = document.createElement("td");
     const gateBtn = document.createElement("button");

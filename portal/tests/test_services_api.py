@@ -543,6 +543,193 @@ def test_enrich_service_uses_public_host_url(tmp_path):
     assert "testsvc4.ddvnguyen.com" in out4["url"]
 
 
+def _patch_probe(monkeypatch, mod, fake_probe):
+    """Make the module probe through fake_probe (serviceslib is imported by ref)."""
+    monkeypatch.setattr(serviceslib, "probe_service", fake_probe)
+
+
+def _sequence_probe(sequence):
+    """Probe fake that pops the next live flag from `sequence`."""
+
+    def fake(svc, timeout=2.0):
+        live = sequence.pop(0)
+        return {"live": live, "latency_ms": 1.0 if live else None,
+                "checked_at": "2026-12-29T00:00:01Z"}
+
+    return fake
+
+
+def test_probe_down_since_preserves_first_failure_and_clears(tmp_path, monkeypatch):
+    """M-1156: down_since keeps the FIRST failure time across repeated probes."""
+    mod = _load_services_api(str(tmp_path), "http://127.0.0.1:1")
+    svc = serviceslib.validate_service({"slug": "flaky", "host": "127.0.0.1", "port": 8080})
+    sequence = [False, False, True]
+
+    def fake_probe(s, timeout=2.0):
+        live = sequence.pop(0)
+        stamp = "2026-12-29T00:00:02Z" if not live else "2026-12-29T00:00:03Z"
+        return {"live": live, "latency_ms": 1.0 if live else None, "checked_at": stamp}
+
+    _patch_probe(monkeypatch, mod, fake_probe)
+
+    first = mod._probe_one(svc)
+    assert first["down_since"] == "2026-12-29T00:00:02Z"
+    second = mod._probe_one(svc)
+    assert second["down_since"] == "2026-12-29T00:00:02Z"
+    recovered = mod._probe_one(svc)
+    assert recovered["live"] is True
+    assert recovered["down_since"] is None
+
+
+def test_probe_disabled_service_has_no_down_since(tmp_path):
+    """M-1156: disabled entries are not health-checked."""
+    mod = _load_services_api(str(tmp_path), "http://127.0.0.1:1")
+    svc = serviceslib.validate_service({"slug": "off", "host": "127.0.0.1", "port": 8080,
+                                       "enabled": False})
+    assert mod._probe_one(svc) == {
+        "live": False, "latency_ms": None, "checked_at": None, "down_since": None,
+    }
+
+
+def test_probe_all_once_propagates_down_since(tmp_path, monkeypatch):
+    """M-1156: the background loop keeps down_since between refreshes."""
+    mod = _load_services_api(str(tmp_path), "http://127.0.0.1:1")
+    svc = serviceslib.validate_service({"slug": "flaky", "host": "127.0.0.1", "port": 8080})
+    serviceslib.save_services(mod.STORE_PATH, [svc])
+    sequence = [False, True]
+
+    def fake_probe(s, timeout=2.0):
+        live = sequence.pop(0)
+        return {"live": live, "latency_ms": 1.0 if live else None,
+                "checked_at": "2026-12-29T00:00:02Z"}
+
+    _patch_probe(monkeypatch, mod, fake_probe)
+    mod._probe_all_once()
+    assert mod._probes["flaky"]["down_since"] == "2026-12-29T00:00:02Z"
+
+    sequence[:] = [True]
+    mod._probe_all_once()
+    assert mod._probes["flaky"]["live"] is True
+    assert mod._probes["flaky"]["down_since"] is None
+
+
+def test_commit_update_rolls_back_store_when_caddy_reload_fails():
+    """M-1156: a failed Caddy reload must not leave the new service in the store."""
+    from http.server import BaseHTTPRequestHandler
+
+    class FailingCaddyAdmin(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.send_response(500)
+            self.end_headers()
+
+    admin_srv = ThreadingHTTPServer(("127.0.0.1", 0), FailingCaddyAdmin)
+    admin_port = admin_srv.server_address[1]
+    threading.Thread(target=admin_srv.serve_forever, daemon=True).start()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        mod = _load_services_api(tmp, f"http://127.0.0.1:{admin_port}")
+        initial = [serviceslib.validate_service({"slug": "existing", "host": "127.0.0.1",
+                                                "port": admin_port})]
+        serviceslib.save_services(mod.STORE_PATH, initial)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.ServicesHandler)
+        api_port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            body = json.dumps({"slug": "new-app", "host": "127.0.0.1",
+                               "port": admin_port,
+                               "level": "tab", "pinned": True, "kind": "page"}).encode()
+            r = urllib.request.Request(
+                f"http://127.0.0.1:{api_port}/api/services",
+                data=body, method="POST",
+                headers={"Content-Type": "application/json",
+                         "Authorization": f"Bearer {mod.TOKEN}"},
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(r, timeout=5)
+            assert exc.value.code == 502
+
+            saved = serviceslib.load_services(mod.STORE_PATH)
+            assert [s["slug"] for s in saved] == ["existing"]
+            cfg = json.loads(open(mod.CADDY_JSON_PATH).read())
+            hosts = []
+            for server in cfg["apps"]["http"]["servers"].values():
+                for route in server["routes"]:
+                    for m in route.get("match", []):
+                        hosts.extend(m.get("host", []))
+            assert "new-app.ddvnguyen.com" not in hosts
+        finally:
+            srv.shutdown()
+            admin_srv.shutdown()
+
+
+def test_post_returns_catalog_metadata_and_down_since():
+    """M-1156: POST returns level/pinned/kind and down_since for a dead upstream."""
+    from http.server import BaseHTTPRequestHandler
+
+    class AdminOk(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.send_response(200)
+            self.end_headers()
+
+    admin_srv = ThreadingHTTPServer(("127.0.0.1", 0), AdminOk)
+    admin_port = admin_srv.server_address[1]
+    threading.Thread(target=admin_srv.serve_forever, daemon=True).start()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        mod = _load_services_api(tmp, f"http://127.0.0.1:{admin_port}")
+        serviceslib.save_services(mod.STORE_PATH, [])
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.ServicesHandler)
+        api_port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            def req(method, path, body):
+                r = urllib.request.Request(
+                    f"http://127.0.0.1:{api_port}{path}",
+                    data=json.dumps(body).encode(), method=method,
+                    headers={"Content-Type": "application/json",
+                             "Authorization": f"Bearer {mod.TOKEN}"},
+                )
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read().decode())
+
+            code, created = req("POST", "/api/services", {
+                "slug": "codespace", "title": "CodeSpace", "host": "127.0.0.1",
+                "port": admin_port, "level": "window", "pinned": True, "kind": "api",
+            })
+            assert code == 201
+            assert created["level"] == "window"
+            assert created["pinned"] is True
+            assert created["kind"] == "api"
+            assert created["live"] is True
+            assert created["down_since"] is None
+
+            # A dead upstream reports down_since but never invents one.
+            code, dead = req("PUT", "/api/services/codespace", {
+                "slug": "codespace", "title": "CodeSpace",
+                "host": "127.0.0.1", "port": 1, "level": "window",
+                "pinned": True, "kind": "api",
+            })
+            assert code == 200
+            assert dead["live"] is False
+            assert dead["down_since"] is not None
+            assert dead["level"] == "window" and dead["kind"] == "api"
+
+            code, listed = req("GET", "/api/services", {})
+            assert code == 200
+            entry = next(s for s in listed["services"] if s["slug"] == "codespace")
+            assert entry["level"] == "window" and entry["pinned"] is True
+            assert entry["kind"] == "api" and entry["down_since"] is not None
+        finally:
+            srv.shutdown()
+            admin_srv.shutdown()
+
+
 def test_desired_native_uses_public_host(monkeypatch):
     """desired_native builds origin from public_host when set (M-849)."""
     os.environ["PORTAL_CONFIG_DIR"] = str(tempfile.gettempdir())

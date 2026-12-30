@@ -120,6 +120,12 @@ def test_badge_script_keys_on_marker_header_not_status():
     assert "r.ok ?" not in serviceslib.TAILNET_GAIN_JS
 
 
+def test_badge_script_only_draws_in_top_window():
+    # M-1156: services embedded in a DSH frame must not each draw a dot; the
+    # top-level DSH window owns the single tailnet-gain indicator.
+    assert "window.top !== window" in serviceslib.TAILNET_GAIN_JS
+
+
 def test_caddy_managed_false_has_no_tailnet_gain_routes():
     cfg = serviceslib.build_caddy_config([_make_service(slug="multica", caddy_managed=False)])
     https_routes = _servers(cfg)["portal_https"]["routes"]
