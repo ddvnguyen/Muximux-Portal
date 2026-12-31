@@ -767,3 +767,27 @@ def test_desired_native_uses_public_host(monkeypatch):
     assert urls["MyApp"] == "https://myapp.ddvnguyen.com/dashboard"
     assert urls["URLSvc"] == "https://urlsvc.example.com/ui"
     assert urls["SLSvc"] == "https://slsvc.ddvnguyen.com/"
+
+
+def test_path_routes_split_upstreams():
+    svc = serviceslib.validate_service({
+        "slug": "multica", "host": "127.0.0.1", "port": 13701,
+        "path_routes": [{"paths": ["/api/*", "/ws"], "not_paths": ["/api/upload-file"],
+                         "host": "10.10.10.21", "port": 8080}],
+    })
+    cfg = serviceslib.build_caddy_config([svc])
+    for server in cfg["apps"]["http"]["servers"].values():
+        route = next(r for r in server["routes"]
+                     if r.get("match") == [{"host": ["multica.ddvnguyen.com"]}])
+        api, web = route["handle"][-1]["routes"]
+        assert api["match"] == [{"path": ["/api/*", "/ws"], "not": [{"path": ["/api/upload-file"]}]}]
+        assert api["handle"][0]["upstreams"] == [{"dial": "10.10.10.21:8080"}]
+        assert web["handle"][0]["upstreams"] == [{"dial": "127.0.0.1:13701"}]
+
+
+@pytest.mark.parametrize("bad", [{}, [{"paths": [], "host": "a", "port": 1}],
+                                 [{"paths": ["api"], "host": "a", "port": 1}],
+                                 [{"paths": ["/a"], "host": "", "port": 1}]])
+def test_path_routes_rejects_bad_input(bad):
+    with pytest.raises(serviceslib.ServiceError):
+        serviceslib.validate_service({"slug": "x", "host": "a", "port": 1, "path_routes": bad})
