@@ -317,7 +317,9 @@ def validate_service(raw: dict, *, require_slug: bool = True, existing_slug: str
     elif not isinstance(icon, dict):
         raise ServiceError("icon must be an object or string")
 
-    return {
+    path_routes = _validate_path_routes(raw.get("path_routes"))
+
+    record = {
         "slug": slug,
         "name": name,
         "title": title,
@@ -337,6 +339,43 @@ def validate_service(raw: dict, *, require_slug: bool = True, existing_slug: str
         "pinned": pinned,
         "kind": kind,
     }
+    if path_routes:
+        record["path_routes"] = path_routes
+    return record
+
+
+def _validate_path_routes(raw) -> list[dict]:
+    """Per-path upstream overrides: [{paths, not_paths?, host, port}].
+
+    Lets one hostname send some paths to another upstream, e.g. an API that
+    must stay reachable while the web UI is down.
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ServiceError("path_routes must be a list")
+    routes = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ServiceError("path_routes entries must be objects")
+        paths = item.get("paths")
+        not_paths = item.get("not_paths", [])
+        for value in (paths, not_paths):
+            if not isinstance(value, list) or not all(isinstance(p, str) and p.startswith("/") for p in value):
+                raise ServiceError("path_routes paths must be lists of strings starting with /")
+        if not paths:
+            raise ServiceError("path_routes paths must not be empty")
+        host = item.get("host")
+        if not isinstance(host, str) or not host.strip() or any(c.isspace() for c in host.strip()):
+            raise ServiceError("path_routes host is required")
+        port = item.get("port")
+        if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+            raise ServiceError("path_routes port must be an integer in 1..65535")
+        route = {"paths": paths, "host": host.strip(), "port": port}
+        if not_paths:
+            route["not_paths"] = not_paths
+        routes.append(route)
+    return routes
 
 
 def probe_service(svc: dict, timeout: float = 2.0) -> dict:
@@ -362,6 +401,23 @@ def _service_hostname(svc: dict, base_domain: str) -> str:
 
 
 def _service_rp_handler(svc: dict, base_domain: str) -> dict:
+    """Handler for a registered service, honouring its path_routes."""
+    default = _upstream_rp_handler(svc, base_domain)
+    if not svc.get("path_routes"):
+        return default
+    routes = []
+    for route in svc["path_routes"]:
+        match: dict = {"path": route["paths"]}
+        if route.get("not_paths"):
+            match["not"] = [{"path": route["not_paths"]}]
+        handler = _upstream_rp_handler(svc, base_domain)
+        handler["upstreams"] = [{"dial": f"{route['host']}:{route['port']}"}]
+        routes.append({"match": [match], "handle": [handler], "terminal": True})
+    routes.append({"handle": [default]})
+    return {"handler": "subroute", "routes": routes}
+
+
+def _upstream_rp_handler(svc: dict, base_domain: str) -> dict:
     """Build the reverse_proxy handler for a single registered service."""
     upstream_dial = f"{svc['host']}:{svc['port']}"
     rp_handler: dict = {

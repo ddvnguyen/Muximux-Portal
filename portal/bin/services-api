@@ -339,7 +339,7 @@ class ServicesHandler(BaseHTTPRequestHandler):
             if idx is None:
                 self._send(404, {"error": f"service '{slug}' not found"})
                 return
-            for key in ("level", "pinned", "kind"):
+            for key in ("level", "pinned", "kind", "path_routes"):
                 if key not in body and key in services[idx]:
                     svc[key] = services[idx][key]
             updated = list(services)
